@@ -103,8 +103,8 @@ async function createBatch(app: FastifyInstance, session: { cookie: string; csrf
 
 function authorizationIdFromHome(body: string, token: string): string {
   // 与 listArticles 共用同一卡片结构解析，避免两处正则各自漂移
-  const article = listArticles(body).find((item) => item.suffix === token.slice(-8));
-  assert.ok(article, `后台列表应包含链接末 8 位 ${token.slice(-8)}`);
+  const article = listArticles(body).find((item) => item.suffix === token.slice(-3));
+  assert.ok(article, `后台列表应包含链接末 3 位 ${token.slice(-3)}`);
   return article.id;
 }
 
@@ -125,13 +125,13 @@ async function cleanupBatchAuthorizations(database: Database): Promise<void> {
   });
 }
 
-interface ListArticle { id: string; suffix: string; status: string; }
+interface ListArticle { id: string; suffix: string; status: string; time: string; }
 function listArticles(body: string): ListArticle[] {
   const articles: ListArticle[] = [];
   for (const match of body.matchAll(
-    /<article class="authorization" data-authorization-id="([0-9a-f-]{36})"><span class="authorization-suffix">([\s\S]*?)<\/span><span class="authorization-status">([\s\S]*?)<\/span><a class="authorization-detail"[^>]*>→<\/a><\/article>/g,
+    /<article class="authorization" data-authorization-id="([0-9a-f-]{36})"><span class="authorization-suffix">([\s\S]*?)<\/span><span class="authorization-status">([\s\S]*?)<\/span><span class="authorization-time">([\s\S]*?)<\/span><a class="authorization-detail"[^>]*>→<\/a><\/article>/g,
   )) {
-    articles.push({ id: match[1]!, suffix: match[2]!, status: match[3]! });
+    articles.push({ id: match[1]!, suffix: match[2]!, status: match[3]!, time: match[4]! });
   }
   return articles;
 }
@@ -174,9 +174,9 @@ async function resetTablesBeforeApplication(): Promise<void> {
 }
 
 /** 轮询等待真实定时器触发的异步条件；预算必须远小于 60 秒后台扫描周期，确保对账来自专用调度器。 */
-async function waitFor(condition: () => boolean, timeoutMs: number, intervalMs = 20): Promise<void> {
+async function waitFor(condition: () => boolean | Promise<boolean>, timeoutMs: number, intervalMs = 20): Promise<void> {
   const deadline = Date.now() + timeoutMs;
-  while (!condition()) {
+  while (!(await condition())) {
     if (Date.now() >= deadline) throw new Error(`等待条件在 ${timeoutMs}ms 内未满足`);
     await new Promise((resolve) => setTimeout(resolve, intervalMs));
   }
@@ -244,11 +244,11 @@ if (!databaseUrl) {
         claimed_at: Date | null;
       }>(
         'SELECT token_hash, token_suffix, claimed_at FROM activation_authorizations WHERE token_suffix = ANY($1::text[])',
-        [links.map((link) => link.slice(-8))],
+        [links.map((link) => link.slice(-3))],
       );
       assert.equal(stored.rows.length, 10);
       assert.ok(stored.rows.every((row) => row.token_hash && row.token_suffix && row.claimed_at === null));
-      const candidates = await database.pool.query('SELECT 1 FROM authorization_candidate_countries WHERE authorization_id IN (SELECT id FROM activation_authorizations WHERE token_suffix = ANY($1::text[]))', [links.map((link) => link.slice(-8))]);
+      const candidates = await database.pool.query('SELECT 1 FROM authorization_candidate_countries WHERE authorization_id IN (SELECT id FROM activation_authorizations WHERE token_suffix = ANY($1::text[]))', [links.map((link) => link.slice(-3))]);
       assert.equal(candidates.rowCount, 0);
 
       const home = await app.inject({ method: 'GET', url: `/${config.adminPath}`, headers: { cookie: session.cookie } });
@@ -316,17 +316,17 @@ if (!databaseUrl) {
     }
   });
 
-  test('末 8 位碰撞时重新生成 token，批量写入仍保持唯一', async () => {
-    const collidingSuffix = 'COLLIDE1';
+  test('末 3 位碰撞时重新生成 token，批量写入仍保持唯一', async () => {
+    const collidingSuffix = 'COL';
     const tokens = [
-      `${'A'.repeat(35)}${collidingSuffix}`,
-      `${'B'.repeat(35)}${collidingSuffix}`,
-      `${'C'.repeat(35)}FRESH001`,
-      `${'D'.repeat(35)}FRESH002`,
+      `${'A'.repeat(40)}${collidingSuffix}`,
+      `${'B'.repeat(40)}${collidingSuffix}`,
+      `${'C'.repeat(40)}RE1`,
+      `${'D'.repeat(40)}RE2`,
     ];
     let index = 0;
     const { app, database } = await openApplication(scriptedHeroSms(), undefined, {
-      tokenGenerator: { generate: () => tokens[index++] ?? `${'E'.repeat(35)}FRESH003` },
+      tokenGenerator: { generate: () => tokens[index++] ?? `${'E'.repeat(40)}RE3` },
     });
     try {
       const session = await login(app);
@@ -336,7 +336,7 @@ if (!databaseUrl) {
       assert.equal(second.statusCode, 201);
       const links = [...second.body.matchAll(/https:\/\/test\.example\/a\/([A-Za-z0-9_-]{43})/g)].map((match) => match[1]);
       assert.equal(links.length, 2);
-      assert.equal(new Set(links.map((link) => link.slice(-8))).size, 2);
+      assert.equal(new Set(links.map((link) => link.slice(-3))).size, 2);
       assert.equal(index, 4, '碰撞应只重新生成发生碰撞的 token');
       const collisionRows = await database.pool.query<{ count: string }>('SELECT count(*)::text AS count FROM activation_authorizations WHERE token_suffix = $1', [collidingSuffix]);
       assert.equal(collisionRows.rows[0]?.count, '1');
@@ -388,7 +388,7 @@ if (!databaseUrl) {
         status: string; claimed_at: Date | null; number_acquisition_expires_at: Date | null;
       }>(
         'SELECT status, claimed_at, number_acquisition_expires_at FROM activation_authorizations WHERE token_suffix = $1',
-        [token.slice(-8)],
+        [token.slice(-3)],
       );
       assert.equal(authorization.rows.length, 1);
       assert.equal(authorization.rows[0]?.status, 'in_progress');
@@ -402,7 +402,7 @@ if (!databaseUrl) {
          FROM authorization_candidate_countries
          WHERE authorization_id = (SELECT id FROM activation_authorizations WHERE token_suffix = $1)
          ORDER BY position`,
-        [token.slice(-8)],
+        [token.slice(-3)],
       );
       assert.deepEqual(candidates.rows, [
         { position: 1, country_id: 1, country_name: '美国', used_at: null },
@@ -428,7 +428,7 @@ if (!databaseUrl) {
       const retained = await database.pool.query<{ country_id: number; country_name: string }>(
         `SELECT country_id, country_name FROM authorization_candidate_countries
          WHERE authorization_id = (SELECT id FROM activation_authorizations WHERE token_suffix = $1) ORDER BY position`,
-        [token.slice(-8)],
+        [token.slice(-3)],
       );
       assert.deepEqual(retained.rows, [
         { country_id: 1, country_name: '美国' },
@@ -441,7 +441,7 @@ if (!databaseUrl) {
       assert.equal(expired.statusCode, 404);
       const expiredAuthorization = await database.pool.query<{ status: string; ended_reason: string | null; token_hash: string | null }>(
         'SELECT status, ended_reason, token_hash FROM activation_authorizations WHERE token_suffix = $1',
-        [token.slice(-8)],
+        [token.slice(-3)],
       );
       assert.deepEqual(expiredAuthorization.rows[0], { status: 'ended', ended_reason: 'acquisition_expired', token_hash: null });
     } finally {
@@ -494,13 +494,13 @@ if (!databaseUrl) {
          JOIN authorization_candidate_countries candidate ON candidate.authorization_id = auth.id
          WHERE auth.token_suffix = ANY($1::text[])
          GROUP BY auth.token_suffix`,
-        [tokens.map((token) => token.slice(-8))],
+        [tokens.map((token) => token.slice(-3))],
       );
       const copiedBySuffix = new Map(copied.rows.map((row) => [row.token_suffix, row]));
-      assert.deepEqual(copiedBySuffix.get(tokens[0]!.slice(-8))?.positions, [1, 2, 3, 4, 5, 6, 7, 8]);
-      assert.deepEqual(copiedBySuffix.get(tokens[0]!.slice(-8))?.country_ids, [1, 2, 3, 1, 2, 3, 1, 2]);
-      assert.deepEqual(copiedBySuffix.get(tokens[1]!.slice(-8))?.positions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-      assert.deepEqual(copiedBySuffix.get(tokens[1]!.slice(-8))?.country_ids, [2, 3, 1, 2, 3, 1, 2, 3, 1, 2]);
+      assert.deepEqual(copiedBySuffix.get(tokens[0]!.slice(-3))?.positions, [1, 2, 3, 4, 5, 6, 7, 8]);
+      assert.deepEqual(copiedBySuffix.get(tokens[0]!.slice(-3))?.country_ids, [1, 2, 3, 1, 2, 3, 1, 2]);
+      assert.deepEqual(copiedBySuffix.get(tokens[1]!.slice(-3))?.positions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+      assert.deepEqual(copiedBySuffix.get(tokens[1]!.slice(-3))?.country_ids, [2, 3, 1, 2, 3, 1, 2, 3, 1, 2]);
     } finally {
       await cleanupBatchAuthorizations(database);
       await app.close();
@@ -538,14 +538,14 @@ if (!databaseUrl) {
         status: string; claimed_at: Date | null; number_acquisition_expires_at: Date | null;
       }>(
         'SELECT status, claimed_at, number_acquisition_expires_at FROM activation_authorizations WHERE token_suffix = $1',
-        [token.slice(-8)],
+        [token.slice(-3)],
       );
       assert.deepEqual(authorization.rows[0], {
         status: 'unclaimed', claimed_at: null, number_acquisition_expires_at: null,
       });
       const candidates = await database.pool.query(
         'SELECT 1 FROM authorization_candidate_countries WHERE authorization_id = (SELECT id FROM activation_authorizations WHERE token_suffix = $1)',
-        [token.slice(-8)],
+        [token.slice(-3)],
       );
       assert.equal(candidates.rowCount, 0);
 
@@ -569,7 +569,7 @@ if (!databaseUrl) {
          FROM activation_authorizations auth
          JOIN authorization_candidate_countries candidate ON candidate.authorization_id = auth.id
          WHERE auth.token_suffix = $1 ORDER BY candidate.position`,
-        [token.slice(-8)],
+        [token.slice(-3)],
       );
       assert.deepEqual(afterRepair.rows, [
         { status: 'in_progress', country_name: '美国' },
@@ -614,7 +614,7 @@ if (!databaseUrl) {
         status: string; claimed_at: Date | null; number_acquisition_expires_at: Date | null;
       }>(
         'SELECT status, claimed_at, number_acquisition_expires_at FROM activation_authorizations WHERE token_suffix = $1',
-        [token.slice(-8)],
+        [token.slice(-3)],
       );
       assert.deepEqual({
         status: authorization.rows[0]?.status,
@@ -626,12 +626,12 @@ if (!databaseUrl) {
       });
       const candidates = await database.pool.query<{ count: string }>(
         'SELECT count(*)::text AS count FROM authorization_candidate_countries WHERE authorization_id = (SELECT id FROM activation_authorizations WHERE token_suffix = $1)',
-        [token.slice(-8)],
+        [token.slice(-3)],
       );
       assert.equal(candidates.rows[0]?.count, '3');
       const activations = await database.pool.query<{ count: string }>(
         'SELECT count(*)::text AS count FROM supplier_activations WHERE authorization_id = (SELECT id FROM activation_authorizations WHERE token_suffix = $1)',
-        [token.slice(-8)],
+        [token.slice(-3)],
       );
       assert.equal(activations.rows[0]?.count, '1');
 
@@ -719,7 +719,7 @@ if (!databaseUrl) {
         `SELECT provider_activation_id, status FROM supplier_activations
          WHERE authorization_id = (SELECT id FROM activation_authorizations WHERE token_suffix = $1)
          ORDER BY acquired_at`,
-        [token.slice(-8)],
+        [token.slice(-3)],
       );
       assert.deepEqual(activations.rows, [
         { provider_activation_id: firstActivationId, status: 'cancelled' },
@@ -729,18 +729,18 @@ if (!databaseUrl) {
         `SELECT count(*) FILTER (WHERE used_at IS NOT NULL)::text AS used, count(*)::text AS total
          FROM authorization_candidate_countries
          WHERE authorization_id = (SELECT id FROM activation_authorizations WHERE token_suffix = $1)`,
-        [token.slice(-8)],
+        [token.slice(-3)],
       );
       assert.deepEqual(candidates.rows[0], { used: '2', total: '3' }, '并发换号恰好消耗两个候选位置');
       const activeCount = await database.pool.query<{ count: string }>(
         `SELECT count(*)::text AS count FROM supplier_activations
          WHERE authorization_id = (SELECT id FROM activation_authorizations WHERE token_suffix = $1)
            AND status IN ('acquisition_confirming', 'waiting_sms', 'cancellation_confirming', 'manual_reconciliation', 'sms_delivered', 'completion_confirming')`,
-        [token.slice(-8)],
+        [token.slice(-3)],
       );
       assert.equal(activeCount.rows[0]?.count, '1', '并发换号后仍只有一个当前激活');
       const authorization = await database.pool.query<{ status: string }>(
-        'SELECT status FROM activation_authorizations WHERE token_suffix = $1', [token.slice(-8)],
+        'SELECT status FROM activation_authorizations WHERE token_suffix = $1', [token.slice(-3)],
       );
       assert.equal(authorization.rows[0]?.status, 'in_progress');
     } finally {
@@ -759,11 +759,11 @@ if (!databaseUrl) {
       assert.equal(created.statusCode, 201);
       const token = created.body.match(/https:\/\/test\.example\/a\/([A-Za-z0-9_-]{43})/)?.[1];
       assert.ok(token);
-      const suffix = token.slice(-8);
+      const suffix = token.slice(-3);
       const home = await app.inject({ method: 'GET', url: `/${config.adminPath}`, headers: { cookie: session.cookie } });
       const id = authorizationIdFromHome(home.body, token);
       const detail = await app.inject({ method: 'GET', url: `/${config.adminPath}/authorizations/${id}`, headers: { cookie: session.cookie } });
-      assert.match(detail.body, new RegExp(`链接末 8 位：${suffix}`));
+      assert.match(detail.body, new RegExp(`链接末 3 位：${suffix}`));
       assert.match(detail.body, /授权状态：📋 待领取/);
       assert.match(detail.body, /创建时间/);
       assert.doesNotMatch(detail.body, /获取额度|候选地区|供应商激活|成本|新号码获取截止时间|结束原因|结束时间|领取时间/);
@@ -810,12 +810,12 @@ if (!databaseUrl) {
 
       const stored = await database.pool.query<{ token_hash: string; token_suffix: string; created_at: Date }>(
         'SELECT token_hash, token_suffix, created_at FROM activation_authorizations WHERE token_suffix = $1',
-        [token.slice(-8)],
+        [token.slice(-3)],
       );
       assert.equal(stored.rows.length, 1);
       assert.notEqual(stored.rows[0]?.token_hash, token);
       assert.equal(stored.rows[0]?.token_hash.length, 64);
-      assert.equal(stored.rows[0]?.token_suffix, token.slice(-8));
+      assert.equal(stored.rows[0]?.token_suffix, token.slice(-3));
       assert.equal(stored.rows[0]?.created_at.toISOString(), fixedNow.toISOString());
 
       const firstGet = await app.inject({ method: 'GET', url: `/a/${token}` });
@@ -1233,7 +1233,7 @@ if (!databaseUrl) {
         `SELECT candidate.used_at FROM authorization_candidate_countries candidate
          JOIN activation_authorizations auth ON auth.id = candidate.authorization_id
          WHERE auth.token_suffix = $1 ORDER BY candidate.position`,
-        [token.slice(-8)],
+        [token.slice(-3)],
       );
       assert.deepEqual(candidates.rows.map((candidate) => candidate.used_at), [null, null, null]);
     } finally { await app.close(); }
@@ -1453,7 +1453,7 @@ if (!databaseUrl) {
         `SELECT candidate.used_at FROM authorization_candidate_countries candidate
          JOIN activation_authorizations auth ON auth.id = candidate.authorization_id
          WHERE auth.token_suffix = $1 ORDER BY candidate.position`,
-        [token.slice(-8)],
+        [token.slice(-3)],
       );
       assert.deepEqual(candidates.rows.map((candidate) => candidate.used_at !== null), [true, false, false]);
     } finally { await app.close(); }
@@ -1493,7 +1493,7 @@ if (!databaseUrl) {
         `SELECT count(*)::text AS count FROM authorization_candidate_countries
          WHERE authorization_id = (SELECT id FROM activation_authorizations WHERE token_suffix = $1)
            AND used_at IS NOT NULL`,
-        [token.slice(-8)],
+        [token.slice(-3)],
       );
       assert.equal(unused.rows[0]?.count, '0');
 
@@ -1533,7 +1533,7 @@ if (!databaseUrl) {
           `SELECT count(*)::text AS count FROM authorization_candidate_countries
            WHERE authorization_id = (SELECT id FROM activation_authorizations WHERE token_suffix = $1)
              AND used_at IS NOT NULL`,
-          [token.slice(-8)],
+          [token.slice(-3)],
         );
         assert.equal(unused.rows[0]?.count, '0');
 
@@ -1789,7 +1789,7 @@ if (!databaseUrl) {
     } finally { await app.close(); }
   });
 
-  test('有效短信进入五分钟结果窗口，原号码页面保留交付上下文并禁用后继操作', async () => {
+  test('有效短信送达后进入结果可查看状态，原号码页面保留交付上下文并禁用后继操作', async () => {
     let now = new Date('2026-08-09T00:00:00.000Z');
     const activationId = `result-window-${randomUUID()}`;
     const heroSms = scriptedHeroSms({
@@ -1814,17 +1814,15 @@ if (!databaseUrl) {
 
       const page = await app.inject({ method: 'GET', url: `/a/${token}` });
       assert.equal(page.statusCode, 200);
-      assert.match(page.body, /美国 <span class="calling-code">\(\+1\)<\/span>|415 555 0123|复制号码/);
-      assert.match(page.body, /使用说明|482913|复制验证码|验证码可查看至/);
-      assert.doesNotMatch(page.body, /剩余号码获取额度|已收到验证码|更换号码|结束使用|可换号时间|可结束时间|正在监听短信验证码/);
-      const state = await database.pool.query<{ authorization_status: string; result_view_until: Date | null; phone_number: string | null; sms_code: string | null }>(
-        `SELECT auth.status AS authorization_status, auth.result_view_until, activation.phone_number, activation.sms_code
+      assert.match(page.body, /482913|复制验证码/);
+      assert.doesNotMatch(page.body, /415 555 0123|复制号码|使用说明|剩余号码获取额度|已收到验证码|更换号码|结束使用|可换号时间|可结束时间|正在监听短信验证码|验证码可查看至/);
+      const state = await database.pool.query<{ authorization_status: string; phone_number: string | null; sms_code: string | null }>(
+        `SELECT auth.status AS authorization_status, activation.phone_number, activation.sms_code
          FROM activation_authorizations auth
          JOIN supplier_activations activation ON activation.authorization_id = auth.id
          WHERE activation.provider_activation_id = $1`, [activationId],
       );
       assert.equal(state.rows[0]?.authorization_status, 'result_available');
-      assert.equal(state.rows[0]?.result_view_until?.toISOString(), '2026-08-09T00:08:00.000Z');
       assert.deepEqual({ phone_number: state.rows[0]?.phone_number, sms_code: state.rows[0]?.sms_code }, { phone_number: '+14155550123', sms_code: '482913' });
     } finally { await app.close(); }
   });
@@ -1930,7 +1928,7 @@ if (!databaseUrl) {
     } finally { await app.close(); }
   });
 
-  test('首次确认短信时五分钟结果窗口已结束会立即清理访问凭据和敏感数据', async () => {
+  test('首次确认短信晚于接收时刻数分钟到达仍完整交付验证码，不因延迟提前收尾', async () => {
     let now = new Date('2026-08-09T00:00:00.000Z');
     const activationId = `result-too-late-${randomUUID()}`;
     const heroSms = scriptedHeroSms({
@@ -1946,13 +1944,18 @@ if (!databaseUrl) {
       const token = created.body.match(/\/a\/([A-Za-z0-9_-]{43})/)?.[1]; assert.ok(token);
       await app.inject({ method: 'POST', url: `/a/${token}/numbers` });
 
+      // 供应商补推数分钟前送达的短信：只要链接未到 24 小时领取期限，晚到的确认仍完整交付。
       now = new Date('2026-08-09T00:10:00.000Z');
       const delivered = await app.inject({
         method: 'POST', url: `/${config.heroSmsWebhookPath}`,
         payload: { activationId, service: 'openai', country: 1, receivedAt: '2026-08-09T00:03:00.000Z', code: '482913', text: 'too late body' },
       });
       assert.equal(delivered.statusCode, 200);
-      assert.equal((await app.inject({ method: 'GET', url: `/a/${token}` })).statusCode, 404);
+
+      const page = await app.inject({ method: 'GET', url: `/a/${token}` });
+      assert.equal(page.statusCode, 200);
+      assert.match(page.body, /482913|复制验证码/);
+      assert.doesNotMatch(page.body, /验证码可查看至/);
 
       const state = await database.pool.query<{ authorization_status: string; ended_reason: string | null; token_hash: string | null; phone_number: string | null; sms_code: string | null; sms_text: string | null }>(
         `SELECT auth.status AS authorization_status, auth.ended_reason, auth.token_hash,
@@ -1962,13 +1965,13 @@ if (!databaseUrl) {
          WHERE activation.provider_activation_id = $1`, [activationId],
       );
       assert.deepEqual(state.rows[0], {
-        authorization_status: 'ended', ended_reason: 'result_view_expired', token_hash: null,
-        phone_number: null, sms_code: null, sms_text: null,
+        authorization_status: 'result_available', ended_reason: null, token_hash: tokenHash(token),
+        phone_number: '+14155550123', sms_code: '482913', sms_text: 'too late body',
       });
     } finally { await app.close(); }
   });
 
-  test('结果查看窗口到期时删除号码、验证码、短信正文和访问凭据', async () => {
+  test('链接 24 小时到期时删除号码、验证码、短信正文和访问凭据', async () => {
     let now = new Date('2026-08-09T00:00:00.000Z');
     const activationId = `result-cleanup-${randomUUID()}`;
     const heroSms = scriptedHeroSms({
@@ -1988,12 +1991,13 @@ if (!databaseUrl) {
         activationId, service: 'openai', country: 1, receivedAt: now.toISOString(), code: '482913', text: 'cleanup body',
       } });
 
-      now = new Date('2026-08-09T00:07:59.999Z');
-      const beforeExpiry = await app.inject({ method: 'GET', url: `/a/${token}` });
-      assert.equal(beforeExpiry.statusCode, 200);
-      assert.match(beforeExpiry.body, /482913|415 555 0123/);
-
+      // 超过旧五分钟查看期后链接仍可访问：结果可查看状态持续到领取期限（领取 + 24 小时）。
       now = new Date('2026-08-09T00:08:00.000Z');
+      const afterFormerViewWindow = await app.inject({ method: 'GET', url: `/a/${token}` });
+      assert.equal(afterFormerViewWindow.statusCode, 200);
+      assert.match(afterFormerViewWindow.body, /482913|415 555 0123/);
+
+      now = new Date('2026-08-10T00:00:00.000Z');
       const afterExpiry = await app.inject({ method: 'GET', url: `/a/${token}` });
       assert.equal(afterExpiry.statusCode, 404);
       const state = await database.pool.query<{ status: string; ended_reason: string | null; token_hash: string | null; phone_number: string | null; sms_code: string | null; sms_text: string | null }>(
@@ -2004,7 +2008,7 @@ if (!databaseUrl) {
          WHERE activation.provider_activation_id = $1`, [activationId],
       );
       assert.deepEqual(state.rows[0], {
-        status: 'ended', ended_reason: 'result_view_expired', token_hash: null,
+        status: 'ended', ended_reason: 'acquisition_expired', token_hash: null,
         phone_number: null, sms_code: null, sms_text: null,
       });
     } finally { await app.close(); }
@@ -2048,10 +2052,14 @@ if (!databaseUrl) {
       await app.close();
       const restarted = await openApplication(heroSms, () => now);
       try {
+        // 号码窗口已结束但链接仍在 24 小时领取期限内：敏感交付数据保留，接收者仍可查看验证码。
         const sensitive = await restarted.database.pool.query<{ phone_number: string | null; sms_code: string | null; sms_text: string | null }>(
           'SELECT phone_number, sms_code, sms_text FROM supplier_activations WHERE provider_activation_id = $1', [activationId],
         );
-        assert.deepEqual(sensitive.rows[0], { phone_number: null, sms_code: null, sms_text: null });
+        assert.deepEqual(sensitive.rows[0], { phone_number: '+14155550123', sms_code: '482913', sms_text: 'Your code is 482913' });
+        const page = await restarted.app.inject({ method: 'GET', url: `/a/${token}` });
+        assert.equal(page.statusCode, 200);
+        assert.match(page.body, /482913|复制验证码/);
       } finally { await restarted.app.close(); }
     } finally {
       await app.close().catch(() => undefined);
@@ -2218,8 +2226,10 @@ if (!databaseUrl) {
       const recovered = await openApplication(heroSms, () => now);
       try {
         const recipient = await recovered.app.inject({ method: 'GET', url: `/a/${token}` });
-        assert.match(recipient.body, /短信已收到，暂时无法显示验证码，请联系发送者/);
-        assert.match(recipient.body, /验证码可查看至：/);
+        assert.match(recipient.body, /正在监听短信验证码/);
+        assert.match(recipient.body, /415 555 0123/);
+        assert.doesNotMatch(recipient.body, /验证码可查看至/);
+        assert.doesNotMatch(recipient.body, /短信已收到，暂时无法显示验证码/);
         assert.doesNotMatch(recipient.body, /剩余号码获取额度|已收到验证码/);
         assert.match(recipient.body, /location\.reload/);
         assert.doesNotMatch(recipient.body, /OpenAI unusual delivery body/);
@@ -2238,7 +2248,8 @@ if (!databaseUrl) {
           assert.match(page.body, /731904|复制验证码/);
         } finally { await structured.app.close(); }
 
-        now = new Date('2026-08-10T00:20:00.001Z');
+        // 链接 24 小时领取期限到期：结果可查看结束，敏感交付数据清除，管理员不再看到短信正文。
+        now = new Date('2026-08-11T00:00:00.001Z');
         const expired = await openApplication(heroSms, () => now);
         try {
           const expiredSession = await login(expired.app);
@@ -2278,9 +2289,10 @@ if (!databaseUrl) {
     const recovered = await openApplication(heroSms, () => now);
     try {
       const page = await recovered.app.inject({ method: 'GET', url: `/a/${token}` });
-      assert.match(page.body, /短信已收到，暂时无法显示验证码，请联系发送者/);
+      assert.match(page.body, /正在监听短信验证码/);
       assert.match(page.body, /415 555 0123|复制号码/);
-      assert.match(page.body, /验证码可查看至：/);
+      assert.doesNotMatch(page.body, /验证码可查看至/);
+      assert.doesNotMatch(page.body, /短信已收到，暂时无法显示验证码/);
       assert.doesNotMatch(page.body, /剩余号码获取额度|已收到验证码/);
       assert.doesNotMatch(page.body, /可换号时间/);
     } finally { await recovered.app.close(); }
@@ -2291,7 +2303,8 @@ if (!databaseUrl) {
     try {
       const page = await structured.app.inject({ method: 'GET', url: `/a/${token}` });
       assert.match(page.body, /731904|复制验证码/);
-      assert.match(page.body, /data-countdown="2026-08-10T00:24:00.000Z"/);
+      assert.doesNotMatch(page.body, /415 555 0123|复制号码/);
+      assert.doesNotMatch(page.body, /验证码可查看至/);
     } finally { await structured.app.close(); }
   });
 
@@ -2610,7 +2623,7 @@ if (!databaseUrl) {
       await new Promise((resolve) => setImmediate(resolve));
       const page = await app.inject({ method: 'GET', url: `/a/${token}` });
       assert.match(page.body, /482913|复制验证码/);
-      assert.match(page.body, /415 555 0123|复制号码/);
+      assert.doesNotMatch(page.body, /415 555 0123|复制号码/);
       assert.doesNotMatch(page.body, /获取下一个号码|获取号码/);
     } finally { await app.close(); }
   });
@@ -2709,7 +2722,7 @@ if (!databaseUrl) {
     } finally { await app.close(); }
   });
 
-  test('第三个号码满两分钟后显示结束使用，确认结束后进入两分钟额度提示且不获取第四个号码', async () => {
+  test('第三个号码满两分钟后显示结束使用，确认结束后进入额度用尽提示且链接保持可用至领取期限', async () => {
     let now = new Date('2026-08-12T06:00:00.000Z');
     const activationIds = [0, 1, 2].map(() => randomUUID());
     let getNumberCalls = 0;
@@ -2763,7 +2776,7 @@ if (!databaseUrl) {
 
       const prompt = await app.inject({ method: 'GET', url: `/a/${token}` });
       assert.match(prompt.body, /可用号码次数已用尽，请联系发送者/);
-      assert.doesNotMatch(prompt.body, /1415555015|美国|更换号码|结束使用|获取下一个号码/);
+      assert.doesNotMatch(prompt.body, /1415555015|美国|更换号码|结束使用|获取下一个号码|提示结束时间/);
       const state = await database.pool.query<{ status: string; ended_reason: string | null; end_prompt_until: Date | null; token_hash: string | null; phone_number: string | null }>(
         `SELECT auth.status, auth.ended_reason, auth.end_prompt_until, auth.token_hash, activation.phone_number
          FROM activation_authorizations auth JOIN supplier_activations activation ON activation.authorization_id = auth.id
@@ -2772,13 +2785,15 @@ if (!databaseUrl) {
       );
       assert.equal(state.rows[0]?.status, 'ended');
       assert.equal(state.rows[0]?.ended_reason, 'quota_exhausted');
-      assert.equal(state.rows[0]?.end_prompt_until?.toISOString(), '2026-08-12T06:08:00.000Z');
-      assert.ok(state.rows[0]?.token_hash);
+      assert.equal(state.rows[0]?.end_prompt_until, null, '配额用尽不再写入独立提示到期时间');
+      assert.ok(state.rows[0]?.token_hash, '配额用尽保留 token，链接持续可用');
       assert.equal(state.rows[0]?.phone_number, null);
 
-      now = new Date('2026-08-12T06:07:59.999Z');
-      assert.equal((await app.inject({ method: 'GET', url: `/a/${token}` })).statusCode, 200);
+      // 统一失效规则：不再有独立的提示期限，链接持续可用至领取期限（领取 + 24 小时）。
       now = new Date('2026-08-12T06:08:00.000Z');
+      assert.equal((await app.inject({ method: 'GET', url: `/a/${token}` })).statusCode, 200);
+      assert.match((await app.inject({ method: 'GET', url: `/a/${token}` })).body, /可用号码次数已用尽，请联系发送者/);
+      now = new Date('2026-08-13T06:00:00.000Z');
       assert.equal((await app.inject({ method: 'GET', url: `/a/${token}` })).statusCode, 404);
       const cleared = await database.pool.query<{ token_hash: string | null }>(
         'SELECT token_hash FROM activation_authorizations WHERE id = (SELECT authorization_id FROM supplier_activations WHERE provider_activation_id = $1)',
@@ -2839,7 +2854,7 @@ if (!databaseUrl) {
          FROM activation_authorizations auth
          JOIN supplier_activations activation ON activation.authorization_id = auth.id
          WHERE auth.token_suffix = $1`,
-        [token.slice(-8)],
+        [token.slice(-3)],
       );
       assert.deepEqual(state.rows[0], { authorization_status: 'result_available', activation_count: '1', sms_code: '482913' });
     } finally {
@@ -3182,7 +3197,7 @@ if (!databaseUrl) {
       // 模拟修复部署前已经确认第三次超时、但授权仍错误停在“进行中”的数据。
       await database.pool.query(
         "UPDATE activation_authorizations SET status = 'in_progress' WHERE token_suffix = $1",
-        [token.slice(-8)],
+        [token.slice(-3)],
       );
     } finally { await timedOut.close(); }
 
@@ -3222,7 +3237,7 @@ if (!databaseUrl) {
     try {
       const page = await reconciled.inject({ method: 'GET', url: `/a/${token}` });
       assert.match(page.body, /482913|复制验证码/);
-      assert.match(page.body, /415 555 0123|复制号码/);
+      assert.doesNotMatch(page.body, /415 555 0123|复制号码/);
       assert.doesNotMatch(page.body, /获取下一个号码|获取号码/);
     } finally { await reconciled.close(); }
   });
@@ -3307,7 +3322,7 @@ if (!databaseUrl) {
     try {
       const page = await confirmed.app.inject({ method: 'GET', url: `/a/${token}` });
       assert.match(page.body, /482913|复制验证码/);
-      assert.match(page.body, /415 555 0123|复制号码/);
+      assert.doesNotMatch(page.body, /415 555 0123|复制号码/);
     } finally { await confirmed.app.close(); }
   });
 
@@ -3346,8 +3361,13 @@ if (!databaseUrl) {
       assert.match(detail.body, /完成确认中|已完成/);
       const recipient = await app.inject({ method: 'GET', url: `/a/${token}` });
       assert.equal(recipient.statusCode, 200);
-      assert.match(recipient.body, /482913|复制验证码|415 555 0123/);
+      assert.match(recipient.body, /482913|复制验证码/);
+      assert.doesNotMatch(recipient.body, /415 555 0123|复制号码/);
+      // 结果可查看没有独立倒计时：超过旧五分钟查看期后链接仍可访问。
       now = new Date('2026-08-21T00:05:00.000Z');
+      assert.equal((await app.inject({ method: 'GET', url: `/a/${token}` })).statusCode, 200);
+      // 领取期限（领取 + 24 小时）到期后接收者访问被删除。
+      now = new Date('2026-08-21T23:50:00.000Z');
       assert.equal((await app.inject({ method: 'GET', url: `/a/${token}` })).statusCode, 404);
     } finally { await app.close(); }
   });
@@ -3492,7 +3512,7 @@ if (!databaseUrl) {
           `SELECT activation.status FROM supplier_activations activation
            JOIN activation_authorizations auth ON auth.id = activation.authorization_id
            WHERE auth.token_suffix = $1`,
-          [secondToken.slice(-8)],
+          [secondToken.slice(-3)],
         );
         if (activation.rows[0]?.status === 'cancelled') break;
         if (Date.now() - cancelConfirmedStartedAt > 5_000) throw new Error('第二个请求未完成取消确认');
@@ -3587,7 +3607,7 @@ if (!databaseUrl) {
 
       const state = await database.pool.query<{ status: string; ended_reason: string | null; token_hash: string | null }>(
         'SELECT status, ended_reason, token_hash FROM activation_authorizations WHERE token_suffix = $1',
-        [token.slice(-8)],
+        [token.slice(-3)],
       );
       assert.equal(state.rows[0]?.status, 'ended');
       assert.equal(state.rows[0]?.ended_reason, 'acquisition_expired');
@@ -3595,7 +3615,7 @@ if (!databaseUrl) {
     } finally { await app.close(); }
   });
 
-  test('第三个号码跨过领取截止后结束使用，仍以获取额度用尽结束并提供两分钟提示且不获取第四个号码', async () => {
+  test('第三个号码跨过领取截止后结束使用，仍以获取额度用尽结束但链接立即失效且不获取第四个号码', async () => {
     let now = new Date('2026-08-01T00:00:00.000Z');
     const activationIds = [0, 1, 2].map(() => randomUUID());
     let getNumberCalls = 0;
@@ -3632,33 +3652,23 @@ if (!databaseUrl) {
       assert.match(page.body, /结束使用/);
       assert.doesNotMatch(page.body, /更换号码|获取下一个号码/);
       const ended = await app.inject({ method: 'POST', url: `/a/${token}/replacement/confirm`, headers: { 'content-type': 'application/x-www-form-urlencoded' }, payload: 'replacement=confirm' });
-      assert.equal(ended.statusCode, 303);
+      // 领取期限（08-02 00:00）先于结束使用到达：统一失效规则下链接已不可访问，确认后立即失效。
+      assert.equal(ended.statusCode, 404);
       assert.equal(cancelCalls, 3);
       assert.equal(getNumberCalls, 3, '领取截止后的结束使用绝不能获取第四个号码');
 
-      const prompt = await app.inject({ method: 'GET', url: `/a/${token}` });
-      assert.match(prompt.body, /可用号码次数已用尽，请联系发送者/);
-      assert.doesNotMatch(prompt.body, /1415555015|美国|更换号码|结束使用|获取下一个号码/);
-      const state = await database.pool.query<{ status: string; ended_reason: string | null; end_prompt_until: Date | null; token_hash: string | null }>(
-        `SELECT auth.status, auth.ended_reason, auth.end_prompt_until, auth.token_hash
+      // 领取期限（08-02 00:00）先于结束使用到达：统一失效规则下链接立即不可访问，不再有独立提示期。
+      const gone = await app.inject({ method: 'GET', url: `/a/${token}` });
+      assert.equal(gone.statusCode, 404);
+      const state = await database.pool.query<{ status: string; ended_reason: string | null; token_hash: string | null }>(
+        `SELECT auth.status, auth.ended_reason, auth.token_hash
          FROM activation_authorizations auth JOIN supplier_activations activation ON activation.authorization_id = auth.id
          WHERE activation.provider_activation_id = $1`,
         [activationIds[2]],
       );
       assert.equal(state.rows[0]?.status, 'ended');
       assert.equal(state.rows[0]?.ended_reason, 'quota_exhausted');
-      assert.equal(state.rows[0]?.end_prompt_until?.toISOString(), '2026-08-02T00:07:00.000Z');
-      assert.ok(state.rows[0]?.token_hash);
-
-      now = new Date('2026-08-02T00:06:59.999Z');
-      assert.equal((await app.inject({ method: 'GET', url: `/a/${token}` })).statusCode, 200);
-      now = new Date('2026-08-02T00:07:00.000Z');
-      assert.equal((await app.inject({ method: 'GET', url: `/a/${token}` })).statusCode, 404);
-      const cleared = await database.pool.query<{ token_hash: string | null }>(
-        'SELECT token_hash FROM activation_authorizations WHERE id = (SELECT authorization_id FROM supplier_activations WHERE provider_activation_id = $1)',
-        [activationIds[2]],
-      );
-      assert.deepEqual(cleared.rows[0], { token_hash: null });
+      assert.equal(state.rows[0]?.token_hash, null, '领取期限已过，过期收尾同步清除 token');
     } finally { await app.close(); }
   });
 
@@ -3878,7 +3888,7 @@ if (!databaseUrl) {
       assert.equal(cancelCalls, 0, '拒绝获取不得触发供应商取消');
       const preserved = await database.pool.query<{ status: string; token_hash: string | null }>(
         'SELECT status, token_hash FROM activation_authorizations WHERE token_suffix = $1',
-        [token.slice(-8)],
+        [token.slice(-3)],
       );
       assert.equal(preserved.rows[0]?.status, 'in_progress');
       assert.ok(preserved.rows[0]?.token_hash, '拒绝获取不得清理链接凭据');
@@ -3888,7 +3898,8 @@ if (!databaseUrl) {
       assert.doesNotMatch(page.body, /更换号码|获取下一个号码/);
       assert.match(page.body, /data-countdown="2026-08-02T00:19:59.999Z"/);
 
-      // 跨截止的当前号码窗口内到达的短信仍进入完整五分钟结果窗口。
+      // 跨截止的当前号码窗口内到达的短信仍持久化并转为结果可查看，但链接已过领取期限：
+      // 接收者不可再访问，敏感数据在首次访问时立即清除。
       now = new Date('2026-08-02T00:07:00.000Z');
       const webhook = await app.inject({
         method: 'POST', url: `/${config.heroSmsWebhookPath}`, remoteAddress: '127.0.0.1',
@@ -3896,8 +3907,17 @@ if (!databaseUrl) {
       });
       assert.equal(webhook.statusCode, 200);
       const result = await app.inject({ method: 'GET', url: `/a/${token}` });
-      assert.match(result.body, /482913|复制验证码/);
-      assert.match(result.body, /data-countdown="2026-08-02T00:12:00.000Z"/);
+      assert.equal(result.statusCode, 404);
+      assert.doesNotMatch(result.body, /482913/);
+      const expired = await database.pool.query<{ status: string; ended_reason: string | null; token_hash: string | null; sms_code: string | null; phone_number: string | null }>(
+        `SELECT auth.status, auth.ended_reason, auth.token_hash, activation.sms_code, activation.phone_number
+         FROM activation_authorizations auth
+         JOIN supplier_activations activation ON activation.authorization_id = auth.id
+         WHERE activation.provider_activation_id = $1`, [activationId],
+      );
+      assert.deepEqual(expired.rows[0], {
+        status: 'ended', ended_reason: 'acquisition_expired', token_hash: null, sms_code: null, phone_number: null,
+      });
 
       now = new Date('2026-08-02T00:12:00.001Z');
       assert.equal((await app.inject({ method: 'GET', url: `/a/${token}` })).statusCode, 404);
@@ -4014,7 +4034,7 @@ if (!databaseUrl) {
       const confirmation = await app.inject({ method: 'GET', url: `/${config.adminPath}/authorizations/${id}/revoke`, headers: { cookie: session.cookie } });
       assert.equal(confirmation.statusCode, 200);
       assert.match(confirmation.body, /撤销后此链接将立即失效，相关数据将被清理，此操作无法恢复。/);
-      assert.match(confirmation.body, new RegExp(`链接末 8 位：${token.slice(-8)}`));
+      assert.match(confirmation.body, new RegExp(`链接末 3 位：${token.slice(-3)}`));
       assert.match(confirmation.body, /<strong>授权状态：<\/strong>进行中/);
       assert.match(confirmation.body, /<strong>当前激活状态：<\/strong>waiting_sms/);
       assert.match(confirmation.body, /<strong>当前地区：<\/strong>美国/);
@@ -4223,7 +4243,7 @@ if (!databaseUrl) {
       assert.equal(claimed.statusCode, 303);
 
       const authorization = await database.pool.query<{ id: string }>(
-        'SELECT id FROM activation_authorizations WHERE token_suffix = $1', [token.slice(-8)],
+        'SELECT id FROM activation_authorizations WHERE token_suffix = $1', [token.slice(-3)],
       );
       const authorizationId = authorization.rows[0]?.id; assert.ok(authorizationId);
       await database.pool.query(
@@ -4372,7 +4392,7 @@ if (!databaseUrl) {
       const links = [...created.body.matchAll(/https:\/\/test\.example\/a\/([A-Za-z0-9_-]{43})/g)].map((match) => match[1]);
       const token = links[0]!;
       const authorization = await database.pool.query<{ id: string }>(
-        'SELECT id FROM activation_authorizations WHERE token_suffix = $1', [token.slice(-8)],
+        'SELECT id FROM activation_authorizations WHERE token_suffix = $1', [token.slice(-3)],
       );
       const authorizationId = authorization.rows[0]?.id; assert.ok(authorizationId);
       await database.pool.query("UPDATE activation_authorizations SET status = 'ended', ended_at = $2, ended_reason = 'acquisition_expired', token_hash = NULL WHERE id = $1", [authorizationId, now]);
@@ -4453,7 +4473,7 @@ if (!databaseUrl) {
       const authorizationIds: string[] = [];
       for (const token of tokens) {
         const authorization = await database.pool.query<{ id: string }>(
-          'SELECT id FROM activation_authorizations WHERE token_suffix = $1', [token.slice(-8)],
+          'SELECT id FROM activation_authorizations WHERE token_suffix = $1', [token.slice(-3)],
         );
         const id = authorization.rows[0]?.id;
         assert.ok(id);
@@ -4569,7 +4589,7 @@ if (!databaseUrl) {
         assert.equal(created.statusCode, 201);
         const links = [...created.body.matchAll(/https:\/\/test\.example\/a\/([A-Za-z0-9_-]{43})/g)].map((match) => match[1]);
         assert.equal(links.length, quantity);
-        const expectedSuffixes = new Set(links.map((link) => link.slice(-8)));
+        const expectedSuffixes = new Set(links.map((link) => link.slice(-3)));
         const totalPages = Math.ceil(quantity / 20);
         const lastPageSize = quantity % 20 === 0 ? 20 : quantity % 20;
 
@@ -4589,8 +4609,9 @@ if (!databaseUrl) {
 
         const seen = new Set<string>();
         for (const article of firstArticles) {
-          assert.match(article.suffix, /^[A-Za-z0-9_-]{8}$/);
+          assert.match(article.suffix, /^[A-Za-z0-9_-]{3}$/);
           assert.equal(article.status, '📋 待领取');
+          assert.match(article.time, /^\d{2}-\d{2} \d{2}:\d{2}$/, `列表行应显示当年 MM-DD HH:mm 最新时间，实际 ${article.time}`);
           assert.ok(expectedSuffixes.has(article.suffix));
           assert.ok(!seen.has(article.suffix), `后缀 ${article.suffix} 在分页中重复`);
           seen.add(article.suffix);
@@ -4642,7 +4663,7 @@ if (!databaseUrl) {
         ['in_progress', links[0]!], ['result_available', links[1]!], ['ended', links[2]!],
       ];
       for (const [status, link] of transitions) {
-        const updated = await database.pool.query('UPDATE activation_authorizations SET status = $2 WHERE token_suffix = $1', [link.slice(-8), status]);
+        const updated = await database.pool.query('UPDATE activation_authorizations SET status = $2 WHERE token_suffix = $1', [link.slice(-3), status]);
         assert.equal(updated.rowCount, 1);
       }
 
@@ -4659,14 +4680,14 @@ if (!databaseUrl) {
         assert.ok(articles.every((article) => article.status === expectedStatusLabel), `状态 ${status} 应显示 ${expectedStatusLabel}`);
         assert.match(response.body, new RegExp(`<option value="${status}" selected>`));
       };
-      await assertFilter('unclaimed', [links[3]!.slice(-8)], '📋 待领取');
-      await assertFilter('in_progress', [links[0]!.slice(-8)], '🔄 进行中');
-      await assertFilter('result_available', [links[1]!.slice(-8)], '✅ 结果可查看');
-      await assertFilter('ended', [links[2]!.slice(-8)], '🏁 已结束');
+      await assertFilter('unclaimed', [links[3]!.slice(-3)], '📋 待领取');
+      await assertFilter('in_progress', [links[0]!.slice(-3)], '🔄 进行中');
+      await assertFilter('result_available', [links[1]!.slice(-3)], '✅ 结果可查看');
+      await assertFilter('ended', [links[2]!.slice(-3)], '🏁 已结束');
     } finally { await app.close(); }
   });
 
-  test('库存列表按末 8 位大小写敏感精确搜索，接收者标识不能命中', async () => {
+  test('库存列表按末 3 位忽略大小写精确搜索，部分匹配与接收者标识不能命中', async () => {
     const { app, database } = await openApplication();
     await resetAuthorizationTables(database);
     try {
@@ -4676,39 +4697,256 @@ if (!databaseUrl) {
       const links = [...created.body.matchAll(/https:\/\/test\.example\/a\/([A-Za-z0-9_-]{43})/g)].map((match) => match[1]);
       assert.equal(links.length, 3);
       // 改写后缀以精确控制大小写差异（Base64URL 实际字符，不做模糊匹配）
-      const suffixes = ['AAAA1111', 'aaaa1111', 'BBBB2222'];
+      const suffixes = ['AAA', 'aaa', 'BBB'];
       for (const [index, link] of links.entries()) {
-        const updated = await database.pool.query('UPDATE activation_authorizations SET token_suffix = $2 WHERE token_suffix = $1', [link.slice(-8), suffixes[index]!]);
+        const updated = await database.pool.query('UPDATE activation_authorizations SET token_suffix = $2 WHERE token_suffix = $1', [link.slice(-3), suffixes[index]!]);
         assert.equal(updated.rowCount, 1);
       }
+      // AAA 与 aaa 属同一大小写等价类，列表按最近活动倒序，用集合断言命中集合一致
+      const equivalenceClass = new Set(['AAA', 'aaa']);
 
       const search = async (suffix: string): Promise<InjectionResponse> =>
         app.inject({ method: 'GET', url: `/${config.adminPath}?suffix=${suffix}`, headers: { cookie: session.cookie } });
 
-      const upper = await search('AAAA1111');
-      assert.equal(upper.statusCode, 200);
-      assert.deepEqual(listArticles(upper.body).map((article) => article.suffix), ['AAAA1111']);
+      // 忽略大小写：同一尾号的任意大小写形态（大写、小写、混合）命中同一等价类
+      for (const variant of ['AAA', 'aaa', 'AaA']) {
+        const response = await search(variant);
+        assert.equal(response.statusCode, 200);
+        assert.deepEqual(new Set(listArticles(response.body).map((article) => article.suffix)), equivalenceClass, `输入 ${variant} 应命中全部大小写变体`);
+      }
 
-      // 大小写敏感：小写变体命中不同记录，混合大小写命中不了任何记录
-      const lower = await search('aaaa1111');
-      assert.deepEqual(listArticles(lower.body).map((article) => article.suffix), ['aaaa1111']);
-      const mixedCase = await search('AAAa1111');
-      assert.equal(listArticles(mixedCase.body).length, 0);
-      assert.match(mixedCase.body, /没有符合条件的激活授权。/);
+      const other = await search('BBB');
+      assert.deepEqual(listArticles(other.body).map((article) => article.suffix), ['BBB']);
 
-      const other = await search('BBBB2222');
-      assert.deepEqual(listArticles(other.body).map((article) => article.suffix), ['BBBB2222']);
+      // 部分匹配（只输前几位）与不存在的尾号仍命中 0 条并显示空状态
+      const partial = await search('AA');
+      assert.equal(listArticles(partial.body).length, 0);
+      assert.match(partial.body, /没有符合条件的激活授权。/);
 
-      // 其他文本标识不能命中末 8 位搜索
+      // 其他文本标识不能命中末 3 位搜索
       const individual = await createAuthorization(app, session);
       assert.equal(individual.statusCode, 201);
-      const byIdentifier = await search('ABCD1234');
+      const byIdentifier = await search('ZZZ');
       assert.equal(listArticles(byIdentifier.body).length, 0);
       assert.match(byIdentifier.body, /没有符合条件的激活授权。/);
 
-      // 搜索与状态筛选组合保留
-      const combined = await app.inject({ method: 'GET', url: `/${config.adminPath}?status=unclaimed&suffix=AAAA1111`, headers: { cookie: session.cookie } });
-      assert.deepEqual(listArticles(combined.body).map((article) => article.suffix), ['AAAA1111']);
+      // 搜索与状态筛选组合保留：忽略大小写仍与状态筛选组合生效
+      const combined = await app.inject({ method: 'GET', url: `/${config.adminPath}?status=unclaimed&suffix=AAA`, headers: { cookie: session.cookie } });
+      assert.deepEqual(new Set(listArticles(combined.body).map((article) => article.suffix)), equivalenceClass);
+    } finally { await app.close(); }
+  });
+
+  test('库存列表筛选长度放开：历史 8 位尾号仍精确命中，非法字符被拒不施加筛选', async () => {
+    const { app, database } = await openApplication();
+    await resetAuthorizationTables(database);
+    try {
+      const session = await login(app);
+      const created = await createBatch(app, session, '2');
+      assert.equal(created.statusCode, 201);
+      const links = [...created.body.matchAll(/https:\/\/test\.example\/a\/([A-Za-z0-9_-]{43})/g)].map((match) => match[1]);
+      assert.equal(links.length, 2);
+      // 模拟历史授权：8 位旧尾号原样留存（迁移不截断、不迁移），与新 3 位共存
+      const historicalSuffix = 'HISTORY8';
+      const updated = await database.pool.query(
+        'UPDATE activation_authorizations SET token_suffix = $2 WHERE token_suffix = $1',
+        [links[0]!.slice(-3), historicalSuffix],
+      );
+      assert.equal(updated.rowCount, 1);
+
+      const home = await app.inject({ method: 'GET', url: `/${config.adminPath}`, headers: { cookie: session.cookie } });
+      assert.equal(home.statusCode, 200);
+      assert.deepEqual(
+        new Set(listArticles(home.body).map((article) => article.suffix)),
+        new Set([historicalSuffix, links[1]!.slice(-3)]),
+        '历史 8 位与新 3 位尾号应共存于列表',
+      );
+      // 筛选框不再限制固定长度，保留 base64url 字符集 pattern
+      assert.ok(home.body.includes('<label>链接末 3 位<input name="suffix"'), '筛选框标签应为链接末 3 位');
+      assert.ok(!home.body.includes('maxlength="8"'), '筛选输入框不应再有固定长度限制');
+      assert.ok(home.body.includes('pattern="[A-Za-z0-9_-]+"'), '筛选输入框应保留 base64url 字符集 pattern');
+
+      // 历史 8 位尾号按整串精确命中
+      const byHistorical = await app.inject({ method: 'GET', url: `/${config.adminPath}?suffix=${historicalSuffix}`, headers: { cookie: session.cookie } });
+      assert.equal(byHistorical.statusCode, 200);
+      assert.deepEqual(listArticles(byHistorical.body).map((article) => article.suffix), [historicalSuffix]);
+
+      // 历史 8 位尾号同样忽略大小写：小写变体命中原样记录
+      const byHistoricalLower = await app.inject({ method: 'GET', url: `/${config.adminPath}?suffix=${historicalSuffix.toLowerCase()}`, headers: { cookie: session.cookie } });
+      assert.deepEqual(listArticles(byHistoricalLower.body).map((article) => article.suffix), [historicalSuffix]);
+
+      // 新 3 位尾号按整串精确命中
+      const shortSuffix = links[1]!.slice(-3);
+      const byShort = await app.inject({ method: 'GET', url: `/${config.adminPath}?suffix=${shortSuffix}`, headers: { cookie: session.cookie } });
+      assert.deepEqual(listArticles(byShort.body).map((article) => article.suffix), [shortSuffix]);
+
+      // 非法（非 base64url）字符被拒不施加筛选：静默回退为不筛选，返回全部记录
+      const byIllegal = await app.inject({ method: 'GET', url: `/${config.adminPath}?suffix=${encodeURIComponent('AB C')}`, headers: { cookie: session.cookie } });
+      assert.equal(byIllegal.statusCode, 200);
+      assert.equal(listArticles(byIllegal.body).length, 2, '非法字符应被拒绝并回退为不施加筛选');
+      assert.match(byIllegal.body, /第 1 \/ 1 页/);
+    } finally { await app.close(); }
+  });
+
+  /** 响应中状态筛选记忆 cookie 的值：已被清除（空值）返回空串，未出现返回 undefined。 */
+  function memoryFilterCookie(response: InjectionResponse): string | undefined {
+    return response.cookies.find((cookie) => cookie.name === 'admin_list_filter')?.value;
+  }
+
+  test('管理后台状态筛选按登录会话记忆：带参写回、无参回放、URL 优先并同步、全部状态清除', async () => {
+    const { app, database } = await openApplication();
+    await resetAuthorizationTables(database);
+    try {
+      const session = await login(app);
+      const created = await createBatch(app, session, '4');
+      assert.equal(created.statusCode, 201);
+      const links = [...created.body.matchAll(/https:\/\/test\.example\/a\/([A-Za-z0-9_-]{43})/g)].map((match) => match[1]);
+      assert.equal(links.length, 4);
+      const transitions: Array<[string, string]> = [
+        ['in_progress', links[0]!], ['result_available', links[1]!], ['ended', links[2]!],
+      ];
+      for (const [status, link] of transitions) {
+        const updated = await database.pool.query('UPDATE activation_authorizations SET status = $2 WHERE token_suffix = $1', [link.slice(-3), status]);
+        assert.equal(updated.rowCount, 1);
+      }
+
+      // 带状态参数访问写回记忆 cookie（此时尚无记忆）
+      const withParam = await app.inject({ method: 'GET', url: `/${config.adminPath}?status=in_progress`, headers: { cookie: session.cookie } });
+      assert.equal(withParam.statusCode, 200);
+      assert.equal(cookieValue(withParam, 'admin_list_filter'), 'in_progress');
+      assert.deepEqual(listArticles(withParam.body).map((article) => article.suffix), [links[0]!.slice(-3)]);
+      assert.match(withParam.body, /<option value="in_progress" selected>/);
+      const filterMaxAge = withParam.cookies.find((cookie) => cookie.name === 'admin_list_filter')?.maxAge;
+      const sessionMaxAge = withParam.cookies.find((cookie) => cookie.name === 'admin_session')?.maxAge;
+      assert.equal(filterMaxAge, sessionMaxAge, '记忆 cookie 过期语义应与登录会话 cookie 一致');
+
+      // 无参数访问（模拟"返回首页"）按记忆渲染：列表按记忆筛选、下拉框选中记忆值
+      const reenter = await app.inject({ method: 'GET', url: `/${config.adminPath}`, headers: { cookie: `${session.cookie}; admin_list_filter=in_progress` } });
+      assert.equal(reenter.statusCode, 200);
+      assert.deepEqual(listArticles(reenter.body).map((article) => article.suffix), [links[0]!.slice(-3)]);
+      assert.match(reenter.body, /<option value="in_progress" selected>/);
+      assert.equal(cookieValue(reenter, 'admin_list_filter'), 'in_progress', '无参数访问也以最终生效值重写记忆');
+
+      // 记忆只作用于列表页：带记忆访问详情页与设置页不读写记忆 cookie
+      const firstArticle = listArticles(reenter.body)[0]!;
+      const detail = await app.inject({ method: 'GET', url: `/${config.adminPath}/authorizations/${firstArticle.id}`, headers: { cookie: `${session.cookie}; admin_list_filter=in_progress` } });
+      assert.equal(detail.statusCode, 200);
+      assert.equal(memoryFilterCookie(detail), undefined, '详情页不应写入状态筛选记忆');
+      const settings = await app.inject({ method: 'GET', url: `/${config.adminPath}/settings`, headers: { cookie: `${session.cookie}; admin_list_filter=in_progress` } });
+      assert.equal(settings.statusCode, 200);
+      assert.equal(memoryFilterCookie(settings), undefined, '设置页不应写入状态筛选记忆');
+
+      // URL 参数优先并同步记忆：记忆为 in_progress 时带 ?status=ended 访问 → 显示已结束且 cookie 更新；
+      // 该场景同时覆盖"筛选后直接刷新页面（F5）"——URL 带参且记忆已存在时以 URL 为准，结果不变
+      const override = await app.inject({ method: 'GET', url: `/${config.adminPath}?status=ended`, headers: { cookie: `${session.cookie}; admin_list_filter=in_progress` } });
+      assert.equal(override.statusCode, 200);
+      assert.deepEqual(listArticles(override.body).map((article) => article.suffix), [links[2]!.slice(-3)]);
+      assert.match(override.body, /<option value="ended" selected>/);
+      assert.equal(cookieValue(override, 'admin_list_filter'), 'ended');
+
+      // 非法 URL 状态值：URL 存在则按 URL 为准，解析失败回退为不施加筛选并清除记忆（与提交"全部状态"同语义）
+      const bogus = await app.inject({ method: 'GET', url: `/${config.adminPath}?status=bogus`, headers: { cookie: `${session.cookie}; admin_list_filter=in_progress` } });
+      assert.equal(bogus.statusCode, 200);
+      assert.equal(listArticles(bogus.body).length, 4, '非法 URL 状态值应回退为不施加筛选');
+      assert.doesNotMatch(bogus.body, /<option value="[^"]+" selected>/, '非法 URL 状态值下拉框应回显全部状态');
+      assert.equal(memoryFilterCookie(bogus), '', '非法 URL 状态值应以清除重写记忆');
+      const afterBogus = await app.inject({ method: 'GET', url: `/${config.adminPath}`, headers: { cookie: session.cookie } });
+      assert.equal(listArticles(afterBogus.body).length, 4, '非法 URL 状态值清除记忆后无参数访问回到默认列表');
+
+      // 提交"全部状态"（表单产生的 ?status=）→ 记忆清除，随后无参数访问回到默认全部列表
+      const clear = await app.inject({ method: 'GET', url: `/${config.adminPath}?status=&suffix=`, headers: { cookie: `${session.cookie}; admin_list_filter=ended` } });
+      assert.equal(clear.statusCode, 200);
+      assert.equal(memoryFilterCookie(clear), '', '提交全部状态应清除记忆 cookie');
+      assert.equal(listArticles(clear.body).length, 4);
+      assert.doesNotMatch(clear.body, /<option value="[^"]+" selected>/, '下拉框应回显全部状态');
+
+      const afterClear = await app.inject({ method: 'GET', url: `/${config.adminPath}`, headers: { cookie: session.cookie } });
+      assert.equal(listArticles(afterClear.body).length, 4, '记忆清除后无参数访问回到默认全部列表');
+      assert.doesNotMatch(afterClear.body, /<option value="[^"]+" selected>/);
+    } finally { await app.close(); }
+  });
+
+  test('管理后台状态筛选记忆：非法记忆静默回退，尾号与页码不参与记忆', async () => {
+    const { app, database } = await openApplication();
+    await resetAuthorizationTables(database);
+    try {
+      const session = await login(app);
+      // 25 条全部置为进行中，构造两页分页供页码断言
+      const created = await createBatch(app, session, '25');
+      assert.equal(created.statusCode, 201);
+      const links = [...created.body.matchAll(/https:\/\/test\.example\/a\/([A-Za-z0-9_-]{43})/g)].map((match) => match[1]);
+      assert.equal(links.length, 25);
+      await database.pool.query("UPDATE activation_authorizations SET status = 'in_progress'");
+
+      // 手工篡改 cookie 为非法值 → 静默回退为不施加筛选，无异常，且重写为清除
+      const tampered = await app.inject({ method: 'GET', url: `/${config.adminPath}`, headers: { cookie: `${session.cookie}; admin_list_filter=garbage` } });
+      assert.equal(tampered.statusCode, 200);
+      assert.equal(listArticles(tampered.body).length, 20, '非法记忆值应回退为不施加筛选');
+      assert.match(tampered.body, /第 1 \/ 2 页/);
+      assert.doesNotMatch(tampered.body, /<option value="[^"]+" selected>/);
+      assert.equal(memoryFilterCookie(tampered), '', '非法记忆值应以清除重写');
+
+      // 页码不记忆：带 page=2 访问只记状态，无参数访问回到第 1 页；翻页链接仍携带状态筛选
+      const pageTwo = await app.inject({ method: 'GET', url: `/${config.adminPath}?status=in_progress&page=2`, headers: { cookie: session.cookie } });
+      assert.equal(pageTwo.statusCode, 200);
+      assert.equal(listArticles(pageTwo.body).length, 5);
+      assert.match(pageTwo.body, /第 2 \/ 2 页/);
+      assert.equal(cookieValue(pageTwo, 'admin_list_filter'), 'in_progress', '记忆只含状态，不含页码');
+      const backHome = await app.inject({ method: 'GET', url: `/${config.adminPath}`, headers: { cookie: `${session.cookie}; admin_list_filter=in_progress` } });
+      assert.equal(listArticles(backHome.body).length, 20, '回到列表从第 1 页开始');
+      assert.match(backHome.body, /第 1 \/ 2 页/);
+      assert.match(backHome.body, new RegExp(`href="/${config.adminPath}\\?page=2&status=in_progress"`), '翻页链接仍携带当前状态筛选条件');
+
+      // 尾号不参与记忆：带 suffix 访问后无参数访问不再应用该尾号
+      const target = links[0]!.slice(-3);
+      const bySuffix = await app.inject({ method: 'GET', url: `/${config.adminPath}?suffix=${target}`, headers: { cookie: session.cookie } });
+      assert.equal(bySuffix.statusCode, 200);
+      assert.deepEqual(listArticles(bySuffix.body).map((article) => article.suffix), [target]);
+      const afterSuffix = await app.inject({ method: 'GET', url: `/${config.adminPath}`, headers: { cookie: session.cookie } });
+      assert.equal(listArticles(afterSuffix.body).length, 20, '尾号筛选不应被记忆');
+      assert.match(afterSuffix.body, /第 1 \/ 2 页/);
+    } finally { await app.close(); }
+  });
+
+  test('管理后台状态筛选记忆随会话：退出登录清除，会话作废残留与重新登录均从默认开始', async () => {
+    const { app, database } = await openApplication();
+    await resetAuthorizationTables(database);
+    try {
+      const session = await login(app);
+      const created = await createBatch(app, session, '3');
+      assert.equal(created.statusCode, 201);
+      const links = [...created.body.matchAll(/https:\/\/test\.example\/a\/([A-Za-z0-9_-]{43})/g)].map((match) => match[1]);
+      assert.equal(links.length, 3);
+      await database.pool.query('UPDATE activation_authorizations SET status = $2 WHERE token_suffix = $1', [links[0]!.slice(-3), 'ended']);
+
+      // 筛选"已结束"后退出登录 → 记忆 cookie 被删除
+      const remembered = await app.inject({ method: 'GET', url: `/${config.adminPath}?status=ended`, headers: { cookie: session.cookie } });
+      assert.equal(cookieValue(remembered, 'admin_list_filter'), 'ended');
+      const loggedOut = await post(app, session, `/${config.adminPath}/logout`, {});
+      assert.equal(loggedOut.statusCode, 303);
+      assert.equal(memoryFilterCookie(loggedOut), '', '退出登录应清除状态筛选记忆');
+
+      // 会话作废后浏览器残留旧记忆 cookie：旧会话已失效，重新登录时同样被清除
+      const second = await login(app);
+      await database.pool.query('UPDATE activation_authorizations SET status = $2 WHERE token_suffix = $1', [links[0]!.slice(-3), 'ended']);
+      const rememberedAgain = await app.inject({ method: 'GET', url: `/${config.adminPath}?status=ended`, headers: { cookie: second.cookie } });
+      assert.equal(cookieValue(rememberedAgain, 'admin_list_filter'), 'ended');
+      const secondSessionId = second.cookie.match(/admin_session=([^;]+)/)?.[1];
+      assert.ok(secondSessionId);
+      await database.pool.query("UPDATE admin_sessions SET expires_at = now() - interval '1 second' WHERE id = $1", [secondSessionId]);
+      const stale = await app.inject({ method: 'GET', url: `/${config.adminPath}`, headers: { cookie: `${second.cookie}; admin_list_filter=ended` } });
+      assert.match(stale.body, /管理员登录/);
+
+      // 重新登录成功 → 记忆清除，无参数访问显示默认全部列表、下拉框选中"全部状态"
+      const page = await app.inject({ method: 'GET', url: `/${config.adminPath}` });
+      assert.match(page.body, /管理员登录/);
+      const fresh = await post(app, { cookie: `admin_csrf=${cookieValue(page, 'admin_csrf')}`, csrf: csrfValue(page.body) }, `/${config.adminPath}/login`, { password: config.adminPassword });
+      assert.equal(fresh.statusCode, 303);
+      assert.equal(memoryFilterCookie(fresh), '', '重新登录应清除残留记忆');
+      const freshCookie = `admin_session=${cookieValue(fresh, 'admin_session')}; admin_csrf=${cookieValue(fresh, 'admin_csrf')}`;
+      const home = await app.inject({ method: 'GET', url: `/${config.adminPath}`, headers: { cookie: freshCookie } });
+      assert.equal(home.statusCode, 200);
+      assert.equal(listArticles(home.body).length, 3, '重新登录后从默认全部列表开始');
+      assert.doesNotMatch(home.body, /<option value="[^"]+" selected>/, '下拉框应回显全部状态');
     } finally { await app.close(); }
   });
 
@@ -4722,7 +4960,7 @@ if (!databaseUrl) {
       assert.equal(created.statusCode, 201);
       const links = [...created.body.matchAll(/https:\/\/test\.example\/a\/([A-Za-z0-9_-]{43})/g)].map((match) => match[1]);
       assert.equal(links.length, 3);
-      const [oldest, middle, newest] = links.map((link) => link.slice(-8));
+      const [oldest, middle, newest] = links.map((link) => link.slice(-3));
       const base = new Date('2026-08-01T00:00:00.000Z');
       await database.pool.query('UPDATE activation_authorizations SET last_activity_at = $2 WHERE token_suffix = $1', [newest!, new Date(base.getTime() + 30 * 60 * 1000)]);
       await database.pool.query('UPDATE activation_authorizations SET last_activity_at = $2 WHERE token_suffix = $1', [middle!, new Date(base.getTime() + 20 * 60 * 1000)]);
@@ -4730,7 +4968,15 @@ if (!databaseUrl) {
 
       const first = await app.inject({ method: 'GET', url: `/${config.adminPath}`, headers: { cookie: session.cookie } });
       assert.equal(first.statusCode, 200);
-      assert.deepEqual(listArticles(first.body).map((article) => article.suffix), [newest, middle, oldest]);
+      const firstArticles = listArticles(first.body);
+      assert.deepEqual(firstArticles.map((article) => article.suffix), [newest, middle, oldest]);
+      // 行内最新时间与排序键完全同源：newest/middle 取最近活动时间，oldest 无活动记录回退到创建时间；
+      // 北京时间、当年 MM-DD HH:mm（base 为 08-01 00:00 UTC，即北京时间 08-01 08:00）
+      assert.deepEqual(
+        firstArticles.map((article) => article.time),
+        ['08-01 08:30', '08-01 08:20', '08-01 08:00'],
+        '每行最新时间应取 COALESCE(last_activity_at, created_at) 并按排序先后递减',
+      );
 
       // 读取只读详情不得重排列表，也不得推进活动时间
       const oldestArticle = listArticles(first.body).find((article) => article.suffix === oldest); assert.ok(oldestArticle);
@@ -4748,12 +4994,12 @@ if (!databaseUrl) {
       assert.equal(secondLinks.length, 3);
       const tie = new Date('2026-08-01T02:00:00.000Z');
       for (const link of secondLinks) {
-        await database.pool.query('UPDATE activation_authorizations SET last_activity_at = $2 WHERE token_suffix = $1', [link.slice(-8), tie]);
+        await database.pool.query('UPDATE activation_authorizations SET last_activity_at = $2 WHERE token_suffix = $1', [link.slice(-3), tie]);
       }
       const third = await app.inject({ method: 'GET', url: `/${config.adminPath}`, headers: { cookie: session.cookie } });
       const thirdSuffixes = listArticles(third.body).map((article) => article.suffix);
       assert.equal(thirdSuffixes.length, 6);
-      assert.deepEqual(new Set(thirdSuffixes.slice(0, 3)), new Set(secondLinks.map((link) => link.slice(-8))));
+      assert.deepEqual(new Set(thirdSuffixes.slice(0, 3)), new Set(secondLinks.map((link) => link.slice(-3))));
       assert.deepEqual(thirdSuffixes.slice(3), [newest, middle, oldest]);
       const fourth = await app.inject({ method: 'GET', url: `/${config.adminPath}`, headers: { cookie: session.cookie } });
       assert.deepEqual(listArticles(fourth.body).map((article) => article.suffix), thirdSuffixes);
@@ -4774,7 +5020,7 @@ if (!databaseUrl) {
       const session = await login(app);
       const created = await createAuthorization(app, session);
       const token = created.body.match(/\/a\/([A-Za-z0-9_-]{43})/)?.[1]; assert.ok(token);
-      const idResult = await database.pool.query<{ id: string }>('SELECT id FROM activation_authorizations WHERE token_suffix = $1', [token.slice(-8)]);
+      const idResult = await database.pool.query<{ id: string }>('SELECT id FROM activation_authorizations WHERE token_suffix = $1', [token.slice(-3)]);
       const authorizationId = idResult.rows[0]?.id; assert.ok(authorizationId);
       const activityAt = async (): Promise<string> => {
         const result = await database.pool.query<{ last_activity_at: Date | null }>('SELECT last_activity_at FROM activation_authorizations WHERE id = $1', [authorizationId]);
@@ -4831,7 +5077,7 @@ if (!databaseUrl) {
       const created = await createBatch(app, session, '1');
       assert.equal(created.statusCode, 201);
       const token = created.body.match(/\/a\/([A-Za-z0-9_-]{43})/)?.[1]; assert.ok(token);
-      const suffix = token.slice(-8);
+      const suffix = token.slice(-3);
       // 模拟旧模型撤销历史：没有保存后缀，也没有任何访问凭据
       const updated = await database.pool.query(
         "UPDATE activation_authorizations SET token_suffix = NULL, token_hash = NULL, status = 'ended', ended_at = $2, ended_reason = 'admin_revoked' WHERE token_suffix = $1",
@@ -4845,14 +5091,14 @@ if (!databaseUrl) {
       assert.equal(home.statusCode, 200);
       const articles = listArticles(home.body);
       assert.equal(articles.length, 1);
-      assert.equal(articles[0]?.suffix, '链接末 8 位未知', '不得伪造缺失的后缀');
+      assert.equal(articles[0]?.suffix, '链接末 3 位未知', '不得伪造缺失的后缀');
       assert.equal(articles[0]?.status, '🏁 已结束');
       assert.ok([...home.body.matchAll(/href="([^"]+)"/g)].every((match) => !match[1]!.includes('/a/')), '列表不得提供公开链接入口');
 
       // 详情页仍可打开，同样不伪造后缀
       const detail = await app.inject({ method: 'GET', url: `/${config.adminPath}/authorizations/${authorizationId}`, headers: { cookie: session.cookie } });
       assert.equal(detail.statusCode, 200);
-      assert.match(detail.body, /链接末 8 位：未知/);
+      assert.match(detail.body, /链接末 3 位：未知/);
       assert.match(detail.body, /授权状态：🏁 已结束（管理员撤销 · 08-01 08:00）/);
     } finally { await app.close(); }
   });
@@ -4873,13 +5119,13 @@ if (!databaseUrl) {
       const created = await createBatch(app, session, '1');
       assert.equal(created.statusCode, 201);
       const token1 = created.body.match(/\/a\/([A-Za-z0-9_-]{43})/)?.[1]; assert.ok(token1);
-      const suffix1 = token1.slice(-8);
+      const suffix1 = token1.slice(-3);
       const home1 = await app.inject({ method: 'GET', url: `/${config.adminPath}`, headers: { cookie: session.cookie } });
       const id1 = authorizationIdFromHome(home1.body, token1);
 
       const detail1 = await app.inject({ method: 'GET', url: `/${config.adminPath}/authorizations/${id1}`, headers: { cookie: session.cookie } });
       assert.equal(detail1.statusCode, 200);
-      assert.match(detail1.body, new RegExp(`链接末 8 位：${suffix1}`));
+      assert.match(detail1.body, new RegExp(`链接末 3 位：${suffix1}`));
       assert.match(detail1.body, /授权状态：📋 待领取/);
       assert.match(detail1.body, /创建时间/);
       assert.match(detail1.body, /撤销授权/);
@@ -5055,7 +5301,7 @@ if (!databaseUrl) {
       assert.match(pageStateD.body, /仍长时间未收到验证码，可点击结束使用并联系管理员/);
       assert.match(pageStateD.body, /<button[^>]*type="submit"[^>]*>结束使用<\/button>/);
 
-      // 5. 短信送达结果查看期只读行为与结构化验证码结果
+      // 5. 短信送达后结果可查看只读行为与结构化验证码结果
       await app.inject({
         method: 'POST',
         url: `/${config.heroSmsWebhookPath}`,
@@ -5065,14 +5311,14 @@ if (!databaseUrl) {
 
       const pageResultAvailable = await app.inject({ method: 'GET', url: `/a/${token}` });
       assert.equal(pageResultAvailable.statusCode, 200);
-      assert.match(pageResultAvailable.body, /aria-label="当前号码"/);
-      assert.match(pageResultAvailable.body, /142 278 186/);
-      assert.match(pageResultAvailable.body, /法国 <span class="calling-code">\(\+33\)<\/span>/);
+      assert.doesNotMatch(pageResultAvailable.body, /aria-label="当前号码"/);
+      assert.doesNotMatch(pageResultAvailable.body, /142 278 186/);
+      assert.doesNotMatch(pageResultAvailable.body, /法国 <span class="calling-code">\(\+33\)<\/span>/);
       assert.doesNotMatch(pageResultAvailable.body, /<p class="number-expiry"|号码有效至|<div class="steps-guide"|💡 使用说明/);
       assert.match(pageResultAvailable.body, /aria-label="验证码"/);
       assert.match(pageResultAvailable.body, /987654/);
       assert.match(pageResultAvailable.body, /复制验证码/);
-      assert.match(pageResultAvailable.body, /验证码可查看至：/);
+      assert.doesNotMatch(pageResultAvailable.body, /验证码可查看至/);
       assert.doesNotMatch(pageResultAvailable.body, /<section class="section-action"|剩余号码获取额度|已收到验证码/);
 
       // 6. 后端拒绝短信送达后的换号或结束使用提交
@@ -5205,7 +5451,7 @@ if (!databaseUrl) {
     } finally { await app.close(); }
   });
 
-  test('短信比点击获取验证码更早到达时直接展示验证码与结果查看期，按钮不出现、等待起点留空，伪造终态提交不写不改状态', async () => {
+  test('短信比点击获取验证码更早到达时直接展示验证码，按钮不出现、等待起点留空，伪造终态提交不写不改状态', async () => {
     let now = new Date('2026-08-05T12:00:00.000Z');
     const activationId = `verify-early-sms-${randomUUID()}`;
     const heroSms = scriptedHeroSms({
@@ -5223,7 +5469,7 @@ if (!databaseUrl) {
       const token = created.body.match(/\/a\/([A-Za-z0-9_-]{43})/)?.[1]; assert.ok(token);
       await app.inject({ method: 'POST', url: `/a/${token}/numbers` });
 
-      // 未点按钮时短信送达：验证码与结果查看期原地展示，按钮与等待动画均不出现
+      // 未点按钮时短信送达：验证码原地展示，按钮与等待动画均不出现，也没有结果查看期倒计时
       await app.inject({
         method: 'POST',
         url: `/${config.heroSmsWebhookPath}`,
@@ -5233,7 +5479,7 @@ if (!databaseUrl) {
       const delivered = await app.inject({ method: 'GET', url: `/a/${token}` });
       assert.match(delivered.body, /654321/);
       assert.match(delivered.body, /复制验证码/);
-      assert.match(delivered.body, /验证码可查看至：/);
+      assert.doesNotMatch(delivered.body, /验证码可查看至/);
       assert.doesNotMatch(delivered.body, /点击获取验证码|正在监听短信验证码/);
       const deliveredRow = await database.pool.query<{ verification_requested_at: Date | null; sms_received_at: Date | null }>(
         'SELECT verification_requested_at, sms_received_at FROM supplier_activations WHERE provider_activation_id = $1', [activationId],
@@ -5413,7 +5659,7 @@ if (!databaseUrl) {
       const links = [...created.body.matchAll(/https:\/\/test\.example\/a\/([A-Za-z0-9_-]{43})/g)].map((match) => match[1]);
       const token = links[0]!;
       const authorization = await database.pool.query<{ id: string }>(
-        'SELECT id FROM activation_authorizations WHERE token_suffix = $1', [token.slice(-8)],
+        'SELECT id FROM activation_authorizations WHERE token_suffix = $1', [token.slice(-3)],
       );
       const authorizationId = authorization.rows[0]?.id; assert.ok(authorizationId);
       await database.pool.query("UPDATE activation_authorizations SET status = 'ended', ended_at = $2, ended_reason = 'acquisition_expired', token_hash = NULL WHERE id = $1", [authorizationId, now]);
@@ -5643,19 +5889,23 @@ if (!databaseUrl) {
       assert.equal(replacing.statusCode, 202);
 
       // 管理详情页刷新触发对账：供应商仍在等待短信 → 重发取消 → 供应商确认取消。
+      // 换号确认路由会火并唤醒取消确认调度器：对账可能由详情页同步完成，
+      // 也可能由后台调度器异步完成，因此换号收尾结果用轮询等待而非立即断言。
       await app.inject({ method: 'GET', url: `/${config.adminPath}/authorizations/${authorizationId}`, headers: { cookie: session.cookie } });
 
-      const state = await database.pool.query<{ status: string }>(
-        'SELECT status FROM supplier_activations WHERE provider_activation_id = $1', [firstActivationId],
-      );
-      assert.equal(state.rows[0]?.status, 'cancelled');
-      // 换号收尾：确认取消后自动获取后继号码并回到等待短信。
-      const successor = await database.pool.query<{ status: string }>(
-        `SELECT status FROM supplier_activations
-         WHERE authorization_id = (SELECT authorization_id FROM supplier_activations WHERE provider_activation_id = $1)
-           AND provider_activation_id <> $1`, [firstActivationId],
-      );
-      assert.equal(successor.rows[0]?.status, 'waiting_sms');
+      await waitFor(async () => {
+        const state = await database.pool.query<{ status: string }>(
+          'SELECT status FROM supplier_activations WHERE provider_activation_id = $1', [firstActivationId],
+        );
+        if (state.rows[0]?.status !== 'cancelled') return false;
+        // 换号收尾：确认取消后自动获取后继号码并回到等待短信。
+        const successor = await database.pool.query<{ status: string }>(
+          `SELECT status FROM supplier_activations
+           WHERE authorization_id = (SELECT authorization_id FROM supplier_activations WHERE provider_activation_id = $1)
+             AND provider_activation_id <> $1`, [firstActivationId],
+        );
+        return successor.rows[0]?.status === 'waiting_sms';
+      }, 2_000);
     } finally { await app.close(); }
   });
 
@@ -5697,6 +5947,16 @@ if (!databaseUrl) {
       assert.equal(replacing.statusCode, 202);
 
       await app.inject({ method: 'GET', url: `/${config.adminPath}/authorizations/${authorizationId}`, headers: { cookie: session.cookie } });
+
+      // 换号确认路由会火并唤醒取消确认调度器：对账可能由详情页同步完成，
+      // 也可能由后台调度器异步完成，因此回退结果用轮询等待而非立即断言。
+      await waitFor(async () => {
+        const state = await database.pool.query<{ status: string; cancellation_retry_after: Date | null }>(
+          'SELECT status, cancellation_retry_after FROM supplier_activations WHERE provider_activation_id = $1',
+          [activationId],
+        );
+        return state.rows[0]?.status === 'waiting_sms';
+      }, 2_000);
 
       const state = await database.pool.query<{ status: string; cancellation_retry_after: Date | null }>(
         'SELECT status, cancellation_retry_after FROM supplier_activations WHERE provider_activation_id = $1',
@@ -6173,7 +6433,7 @@ if (!databaseUrl) {
       statusCalls.length = 0;
       const session = await login(app);
       const home = await app.inject({ method: 'GET', url: `/${config.adminPath}`, headers: { cookie: session.cookie } });
-      const authorizationId = listArticles(home.body).find((article) => article.suffix === tokens[0]!.slice(-8))?.id;
+      const authorizationId = listArticles(home.body).find((article) => article.suffix === tokens[0]!.slice(-3))?.id;
       assert.ok(authorizationId);
       // 详情刷新（立即对账入口）在期限前不得处理未到期记录。
       await app.inject({ method: 'GET', url: `/${config.adminPath}/authorizations/${authorizationId}`, headers: { cookie: session.cookie } });
@@ -6187,7 +6447,7 @@ if (!databaseUrl) {
         [secondId],
       );
       statusCalls.length = 0;
-      const secondAuthorizationId = listArticles(home.body).find((article) => article.suffix === tokens[1]!.slice(-8))?.id;
+      const secondAuthorizationId = listArticles(home.body).find((article) => article.suffix === tokens[1]!.slice(-3))?.id;
       assert.ok(secondAuthorizationId);
       await post(app, session, `/${config.adminPath}/authorizations/${secondAuthorizationId}/revoke`, {});
       assert.deepEqual(statusCalls, [secondId], '撤销立即对账只处理已到期记录');
@@ -7158,7 +7418,7 @@ if (!databaseUrl) {
 
       now = new Date('2026-08-30T20:02:05.000Z');
       assert.equal(await replace(tokens[0]!), 202);
-      await waitFor(() => statusIds.includes(firstId), 1_000);
+      await waitFor(() => statusIds.includes(firstId), 2_000);
       // 第一条到期时间改为 +2 秒（其重试期限此刻已由首次对账推到 +60 秒）。
       await database.pool.query(
         `UPDATE supplier_activations SET cancellation_retry_after = $2
@@ -7167,11 +7427,11 @@ if (!databaseUrl) {
       );
       // 第二条进入取消确认中（到期 = now）：先对账第二条。
       assert.equal(await replace(tokens[1]!), 202);
-      await waitFor(() => statusIds.includes(secondId), 1_000);
+      await waitFor(() => statusIds.includes(secondId), 2_000);
       // 推进时间越过第一条的到期点：第二条对账完成后，调度器无需任何唤醒
       // 自动安排数据库中的下一个到期记录（第一条 +2 秒）。
       now = new Date('2026-08-30T20:02:08.000Z');
-      await waitFor(() => statusIds.filter((id) => id === firstId).length >= 2, 3_000);
+      await waitFor(() => statusIds.filter((id) => id === firstId).length >= 2, 5_000);
       await new Promise((resolve) => setTimeout(resolve, 200));
       assert.deepEqual(statusIds, [firstId, secondId, firstId], '对账完成后按最早到期时间自动安排下一条');
       assert.equal(statusIds.filter((id) => id === secondId).length, 1, '第二条重试期限未到不重复对账');

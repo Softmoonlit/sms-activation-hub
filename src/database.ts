@@ -23,6 +23,8 @@ export interface AuthorizationListRecord {
   id: string;
   tokenSuffix?: string;
   status: '待领取' | '进行中' | '结果可查看' | '已结束';
+  /** 最近活动时间：SQL 内取 COALESCE(last_activity_at, created_at)，与列表主排序键同源。 */
+  lastActiveAt: Date;
 }
 
 export interface AuthorizationListPage {
@@ -105,7 +107,7 @@ function completeDefaultCandidateLocationsFromRows(
 
 export class AuthorizationTokenSuffixCollisionError extends Error {
   constructor(readonly suffix: string) {
-    super(`授权链接末 8 位已存在：${suffix}`);
+    super(`授权链接末 3 位已存在：${suffix}`);
   }
 }
 
@@ -312,9 +314,9 @@ export class Database {
 
       ALTER TABLE activation_authorizations DROP CONSTRAINT IF EXISTS activation_authorizations_expires_at_check;
       ALTER TABLE activation_authorizations DROP CONSTRAINT IF EXISTS activation_authorizations_check;
+      -- 尾号缩短为末 3 位后不再施加长度 CHECK：新数据长度由 token.slice(-3) 单一写入点保证，
+      -- 历史 8 位尾号原样留存，与新 3 位在同一 token_suffix 列按整串唯一天然共存。
       ALTER TABLE activation_authorizations DROP CONSTRAINT IF EXISTS activation_authorizations_token_suffix_check;
-      ALTER TABLE activation_authorizations ADD CONSTRAINT activation_authorizations_token_suffix_check
-        CHECK (token_suffix IS NULL OR length(token_suffix) = 8);
 
       CREATE UNIQUE INDEX IF NOT EXISTS activation_authorizations_token_hash_idx
         ON activation_authorizations (token_hash)
@@ -460,12 +462,11 @@ export class Database {
         WHERE status = 'timed_out' AND timeout_final_status_confirmed_at IS NULL;
 
       -- 旧运行时版本可能在三个候选位置都消耗且最后激活已超时后留下 in_progress 中间态；
-      -- 收缩模型下收敛为已结束并记录额度用尽原因，提示窗口期内仍保留 token。
+      -- 收缩模型下收敛为已结束并记录额度用尽原因，token 保留至领取期限由过期任务统一清除。
       UPDATE activation_authorizations auth
         SET status = 'ended',
             ended_reason = COALESCE(ended_reason, 'quota_exhausted'),
             ended_at = COALESCE(ended_at, now()),
-            end_prompt_until = COALESCE(end_prompt_until, now() + INTERVAL '2 minutes'),
             last_activity_at = now()
         WHERE auth.status = 'in_progress'
           AND NOT EXISTS (
@@ -769,7 +770,9 @@ export class Database {
     };
 
     if (status) where.push(`auth.status = ANY(${addValue(AUTHORIZATION_LIST_STATUS_BUCKETS[status])})`);
-    if (tokenSuffix) where.push(`auth.token_suffix = ${addValue(tokenSuffix)}`);
+    // 尾号筛选忽略大小写：列值与输入值同时归一化后整串等值比较，命中该尾号的全部大小写变体；
+    // 匹配语义仍是完整尾号相符，不做 LIKE/模糊匹配，查询保持参数化。
+    if (tokenSuffix) where.push(`LOWER(auth.token_suffix) = LOWER(${addValue(tokenSuffix)})`);
     const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
 
     const countResult = await this.pool.query<{ count: string }>(
@@ -783,9 +786,9 @@ export class Database {
     const offsetValue = addValue(offset);
     const limitValue = addValue(AUTHORIZATION_LIST_PAGE_SIZE);
     const result = await this.pool.query<{
-      id: string; token_suffix: string | null; status: AuthorizationStatus;
+      id: string; token_suffix: string | null; status: AuthorizationStatus; last_active_at: Date;
     }>(
-      `SELECT auth.id, auth.token_suffix, auth.status
+      `SELECT auth.id, auth.token_suffix, auth.status, COALESCE(auth.last_activity_at, auth.created_at) AS last_active_at
        FROM activation_authorizations auth
        ${whereClause}
        ORDER BY COALESCE(auth.last_activity_at, auth.created_at) DESC, auth.created_at DESC, auth.id DESC
@@ -797,6 +800,7 @@ export class Database {
       id: row.id,
       ...(row.token_suffix !== null ? { tokenSuffix: row.token_suffix } : {}),
       status: AUTHORIZATION_LIST_STATUS_LABELS[topLevelStatusOf(row.status)],
+      lastActiveAt: row.last_active_at,
     }));
     return {
       items,
@@ -822,12 +826,14 @@ export class Database {
 
   async expireDueAuthorizations(now: Date): Promise<void> {
     await this.transaction(async (client) => {
-      const due = await client.query<{ id: string; status: AuthorizationStatus }>(
-        `SELECT id, status FROM activation_authorizations
+      const due = await client.query<{ id: string }>(
+        `SELECT id FROM activation_authorizations
          WHERE number_acquisition_expires_at IS NOT NULL
            AND number_acquisition_expires_at <= $1
-           AND status NOT IN ('result_available', 'ended')
-           AND NOT (status = 'ended' AND end_prompt_until > $1)
+           AND (
+             status IN ('in_progress', 'result_available')
+             OR (status = 'ended' AND ended_reason = 'quota_exhausted')
+           )
            AND NOT (
              status = 'in_progress' AND EXISTS (
                SELECT 1 FROM supplier_activations activation
@@ -848,15 +854,17 @@ export class Database {
       );
       if (!due.rowCount) return;
       const ids = due.rows.map((row) => row.id);
-      await client.query(
+      const expired = await client.query<{ id: string }>(
         `UPDATE activation_authorizations
          SET status = 'ended',
              ended_at = COALESCE(ended_at, $2),
              ended_reason = COALESCE(ended_reason, 'acquisition_expired'),
              token_hash = NULL, last_activity_at = $2
          WHERE id = ANY($1::uuid[])
-           AND status NOT IN ('result_available', 'ended')
-           AND NOT (status = 'ended' AND end_prompt_until > $2)
+           AND (
+             status IN ('in_progress', 'result_available')
+             OR (status = 'ended' AND ended_reason = 'quota_exhausted')
+           )
            AND NOT (
              status = 'in_progress' AND EXISTS (
                SELECT 1 FROM supplier_activations activation
@@ -870,14 +878,24 @@ export class Database {
                WHERE request.authorization_id = activation_authorizations.id
                  AND request.status IN ('requesting', 'reconciling', 'manual')
              )
-           )`,
+           )
+         RETURNING id`,
         [ids, now],
+      );
+      const expiredIds = expired.rows.map((row) => row.id);
+      if (expiredIds.length === 0) return;
+      // 到期即清除敏感交付数据：结果可查看不再有独立查看期，链接 24 小时到期是唯一自动清除路径。
+      await client.query(
+        `UPDATE supplier_activations
+         SET phone_number = NULL, sms_code = NULL, sms_text = NULL
+         WHERE authorization_id = ANY($1::uuid[])`,
+        [expiredIds],
       );
     });
   }
 
   async expireAuthorization(id: string, now: Date): Promise<void> {
-    await this.pool.query(
+    const expired = await this.pool.query<{ id: string }>(
       `UPDATE activation_authorizations
        SET status = 'ended',
            ended_at = COALESCE(ended_at, $2),
@@ -885,8 +903,10 @@ export class Database {
            token_hash = NULL, last_activity_at = $2
        WHERE id = $1 AND number_acquisition_expires_at IS NOT NULL
          AND number_acquisition_expires_at <= $2
-         AND status NOT IN ('result_available', 'ended')
-         AND NOT (status = 'ended' AND end_prompt_until > $2)
+         AND (
+           status IN ('in_progress', 'result_available')
+           OR (status = 'ended' AND ended_reason = 'quota_exhausted')
+         )
          AND NOT (
            status = 'in_progress' AND EXISTS (
              SELECT 1 FROM supplier_activations activation
@@ -903,6 +923,14 @@ export class Database {
          )`,
       [id, now],
     );
+    if (expired.rowCount) {
+      await this.pool.query(
+        `UPDATE supplier_activations
+         SET phone_number = NULL, sms_code = NULL, sms_text = NULL
+         WHERE authorization_id = $1`,
+        [id],
+      );
+    }
   }
 
   async close(): Promise<void> {

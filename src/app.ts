@@ -19,6 +19,9 @@ import { escapeHtml } from './html.js';
 
 const ADMIN_COOKIE = 'admin_session';
 const CSRF_COOKIE = 'admin_csrf';
+// 状态筛选记忆：明文记录管理后台列表最近一次生效的状态筛选（unclaimed/in_progress/result_available/ended），
+// 空值或缺失即无记忆；随管理员登录会话存活，登录成功与退出登录时清除，只作用于后台根路径列表页。
+const ADMIN_LIST_FILTER_COOKIE = 'admin_list_filter';
 const HEROSMS_COMPATIBILITY_URL = 'https://hero-sms.com/stubs/handler_api.php';
 
 interface LoginBody {
@@ -192,24 +195,26 @@ function htmlPage(title: string, content: string): string {
     .card form.batch-create-form button { margin: 0; min-height: 40px; }
     .card form.batch-create-form label { gap: 6px; }
     .authorization-list { display: grid; gap: 0; }
-    .authorization-list .authorization { box-sizing: border-box; min-height: 56px; display: grid; grid-template-columns: minmax(0, 1fr) auto 40px; align-items: center; gap: 16px; padding: 8px 0; }
+    .authorization-list .authorization { box-sizing: border-box; min-height: 56px; display: grid; grid-template-columns: minmax(0, 1fr) auto auto 40px; align-items: center; gap: 16px; padding: 8px 0; }
     .authorization-suffix { min-width: 0; overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 14px; }
     .authorization-status { white-space: nowrap; color: #53616c; font-size: 14px; }
+    .authorization-time { white-space: nowrap; color: #53616c; font-size: 14px; font-variant-numeric: tabular-nums; }
     .authorization-detail { box-sizing: border-box; width: 40px; height: 40px; display: inline-flex; align-items: center; justify-content: center; border-radius: 4px; color: #0f6655; background: #edf3f1; font-size: 24px; line-height: 1; text-decoration: none; }
     .authorization-detail:hover { background: #dcebe6; }
     .pagination { display: flex; align-items: center; justify-content: center; gap: 16px; margin-top: 18px; font-size: 14px; }
     .pagination a { min-width: 72px; height: 36px; box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; border-radius: 4px; color: #0f6655; background: #edf3f1; text-decoration: none; }
     .pagination a.disabled { color: #9daab2; background: #f0f2f3; pointer-events: none; }
-    @media (max-width: 600px) { .shell { width: min(calc(100% - 32px), 1000px); } .inventory-filters { gap: 8px; } .authorization-list .authorization { gap: 8px; grid-template-columns: minmax(0, 1fr) auto 40px; } .authorization-status { font-size: 13px; } .pagination { gap: 8px; } }
+    @media (max-width: 600px) { .shell { width: min(calc(100% - 32px), 1000px); } .inventory-filters { gap: 8px; } .authorization-list .authorization { gap: 8px; grid-template-columns: minmax(0, 1fr) auto auto 40px; } .authorization-status { font-size: 13px; } .authorization-time { font-size: 13px; } .pagination { gap: 8px; } }
     .danger { background: #a12424; }
     .token { overflow-wrap: anywhere; padding: 12px; background: #edf3f1; border-radius: 4px; }
     .recipient { width: min(calc(100% - 32px), 520px); }
     .section-verification-result { border-bottom: 1px solid #edf2f5; padding-bottom: 14px; }
+    .panel > .section-verification-result:last-child { border-bottom: none; padding-bottom: 0; }
     .section-action { margin-top: 14px; }
     .country { font-weight: 600; font-size: 16px; margin: 0 0 12px; color: #17202a; }
     .country .calling-code { color: #53616c; font-size: 13px; font-weight: 500; }
     .number { margin: 12px 0; color: #17202a; font-size: clamp(28px, 8vw, 40px); font-weight: 700; letter-spacing: .02em; overflow-wrap: anywhere; }
-    .number-expiry, .result-view-expiry { color: #53616c; font-size: 14px; margin: 12px 0 0; }
+    .number-expiry { color: #53616c; font-size: 14px; margin: 12px 0 0; }
     .quota-info { color: #53616c; font-size: 14px; margin: 0 0 4px; font-weight: 500; }
     .action-prompt { color: #53616c; font-size: 14px; margin: 0 0 8px; line-height: 1.55; overflow-wrap: anywhere; }
     .facts { display: grid; gap: 10px; margin: 20px 0; padding: 0; list-style: none; color: #53616c; }
@@ -256,11 +261,20 @@ function adminPage(title: string, heading: string, path: string, csrfToken: stri
   return htmlPage(title, `<main class="shell"><header><nav><a href="${navigationPath}">${navLabelWithIcon(navigationLabel)}</a></nav><h1>${headingWithIcon(heading)}</h1><form method="post" action="/${path}/logout"><input type="hidden" name="csrf" value="${csrfToken}"><button type="submit">退出登录</button></form></header>${content}</main>`);
 }
 
-function parseAuthorizationListQuery(query: { page?: string; status?: string; suffix?: string }): AuthorizationListQuery {
-  const status = ['unclaimed', 'in_progress', 'result_available', 'ended'].includes(query.status ?? '')
-    ? query.status as AuthorizationListTopLevelStatus
+function parseStatusFilter(value: string | undefined): AuthorizationListTopLevelStatus | undefined {
+  return ['unclaimed', 'in_progress', 'result_available', 'ended'].includes(value ?? '')
+    ? value as AuthorizationListTopLevelStatus
     : undefined;
-  const suffix = /^[A-Za-z0-9_-]{8}$/.test(query.suffix ?? '') ? query.suffix : undefined;
+}
+
+// 状态筛选记忆合并规则：URL 的 status 参数存在（含空值）→ 以 URL 值为准并写回记忆；
+// status 参数缺失 → 采用记忆值；非法值一律静默回退为不施加筛选。
+// 返回的查询中的 status 即合并后的生效状态（undefined 表示全部状态，记忆应被清除）。
+function parseAuthorizationListQuery(query: { page?: string; status?: string; suffix?: string }, rememberedStatus: string | undefined): AuthorizationListQuery {
+  const status = query.status !== undefined ? parseStatusFilter(query.status) : parseStatusFilter(rememberedStatus);
+  // 尾号筛选不锁死固定长度：新授权为末 3 位，历史授权留存 8 位，两者均按整串精确等值匹配（忽略大小写）；
+  // 非法（非 base64url）字符被拒后静默回退为不施加筛选。
+  const suffix = /^[A-Za-z0-9_-]+$/.test(query.suffix ?? '') ? query.suffix : undefined;
   const page = /^\d+$/.test(query.page ?? '') ? Number(query.page) : undefined;
   return {
     ...(page !== undefined && Number.isSafeInteger(page) && page >= 1 ? { page } : {}),
@@ -280,16 +294,16 @@ function adminShell(path: string, csrfToken: string, listPage: AuthorizationList
     const encoded = params.toString();
     return encoded ? `?${encoded}` : '';
   };
-  const filters = `<form class="inventory-filters" method="get" action="/${path}"><label>状态<select name="status"><option value="">全部状态</option><option value="unclaimed"${listPage.status === 'unclaimed' ? ' selected' : ''}>待领取</option><option value="in_progress"${listPage.status === 'in_progress' ? ' selected' : ''}>进行中</option><option value="result_available"${listPage.status === 'result_available' ? ' selected' : ''}>结果可查看</option><option value="ended"${listPage.status === 'ended' ? ' selected' : ''}>已结束</option></select></label><label>链接末 8 位<input name="suffix" value="${escapeHtml(listPage.tokenSuffix ?? '')}" inputmode="text" maxlength="8" pattern="[A-Za-z0-9_-]{8}"></label><button type="submit">筛选</button></form>`;
+  const filters = `<form class="inventory-filters" method="get" action="/${path}"><label>状态<select name="status"><option value="">全部状态</option><option value="unclaimed"${listPage.status === 'unclaimed' ? ' selected' : ''}>待领取</option><option value="in_progress"${listPage.status === 'in_progress' ? ' selected' : ''}>进行中</option><option value="result_available"${listPage.status === 'result_available' ? ' selected' : ''}>结果可查看</option><option value="ended"${listPage.status === 'ended' ? ' selected' : ''}>已结束</option></select></label><label>链接末 3 位<input name="suffix" value="${escapeHtml(listPage.tokenSuffix ?? '')}" inputmode="text" pattern="[A-Za-z0-9_-]+"></label><button type="submit">筛选</button></form>`;
   const recent = listPage.items.length === 0
     ? `<p class="empty">${listPage.total === 0 && (listPage.status || listPage.tokenSuffix) ? '没有符合条件的激活授权。' : '尚未创建激活授权。'}</p>`
-    : `<div class="authorization-list">${listPage.items.map((authorization) => `<article class="authorization" data-authorization-id="${authorization.id}"><span class="authorization-suffix">${escapeHtml(authorization.tokenSuffix ?? '链接末 8 位未知')}</span><span class="authorization-status">${escapeHtml(authorizationStatusLabel(authorization.status))}</span><a class="authorization-detail" aria-label="查看详情" href="/${path}/authorizations/${authorization.id}">→</a></article>`).join('')}</div>`;
+    : `<div class="authorization-list">${listPage.items.map((authorization) => `<article class="authorization" data-authorization-id="${authorization.id}"><span class="authorization-suffix">${escapeHtml(authorization.tokenSuffix ?? '链接末 3 位未知')}</span><span class="authorization-status">${escapeHtml(authorizationStatusLabel(authorization.status))}</span><span class="authorization-time">${escapeHtml(formatDateTime(authorization.lastActiveAt, currentDate))}</span><a class="authorization-detail" aria-label="查看详情" href="/${path}/authorizations/${authorization.id}">→</a></article>`).join('')}</div>`;
   const pagination = listPage.totalPages > 0
     ? `<nav class="pagination" aria-label="授权列表分页"><a class="pagination-previous${listPage.hasPreviousPage ? '' : ' disabled'}"${listPage.hasPreviousPage ? ` href="/${path}${listQuery({ page: listPage.page - 1 })}"` : ' aria-disabled="true"'}>上一页</a><span>第 ${listPage.page} / ${listPage.totalPages} 页</span><a class="pagination-next${listPage.hasNextPage ? '' : ' disabled'}"${listPage.hasNextPage ? ` href="/${path}${listQuery({ page: listPage.page + 1 })}"` : ' aria-disabled="true"'}>下一页</a></nav>`
     : '';
   const reconciliationMarkup = reconciliations.length === 0 ? '' : `<section class="card"><h2>号码获取对账</h2><p class="error">全局号码获取队列已暂停，处理完成后自动恢复。</p>${reconciliations.map((request) => {
     const candidates = request.candidates.map((candidate) => `<li>激活 ID ${escapeHtml(candidate.activationId)}${candidate.countryId !== undefined ? `，地区 ${candidate.countryId}` : ''}${candidate.activationTime ? `，时间 ${escapeHtml(formatDateTime(candidate.activationTime, currentDate))}` : ''}<form method="post" action="/${path}/acquisition-requests/${request.id}/candidates/${encodeURIComponent(candidate.activationId)}/link"><input type="hidden" name="csrf" value="${csrfToken}"><button type="submit">关联此供应商激活</button></form></li>`).join('');
-    const recipient = `链接末 8 位：${request.tokenSuffix ?? '未知'}`;
+    const recipient = `链接末 3 位：${request.tokenSuffix ?? '未知'}`;
     return `<article class="authorization"><p><strong>${escapeHtml(recipient)}</strong> · ${request.status}</p><p>${escapeHtml(request.countryName)}，请求时间：${escapeHtml(formatDateTime(request.requestedAt, currentDate))}</p>${candidates ? `<ul>${candidates}</ul>` : '<p>当前没有可关联候选。</p>'}<form method="post" action="/${path}/acquisition-requests/${request.id}/reconcile"><input type="hidden" name="csrf" value="${csrfToken}"><button type="submit">重新执行对账</button></form><form method="post" action="/${path}/acquisition-requests/${request.id}/confirm-absent"><input type="hidden" name="csrf" value="${csrfToken}"><button class="danger" type="submit">确认未产生激活</button></form></article>`;
   }).join('')}</section>`;
   const content = `<section class="dashboard">${errorMarkup}${reconciliationMarkup}<section class="card"><h2>批量创建激活授权链接</h2><p>一次可生成 1 至 50 条授权链接。</p><form class="batch-create-form" method="post" action="/${path}/authorizations/batch/preview"><input type="hidden" name="csrf" value="${csrfToken}"><button type="submit">预览批量创建</button><label>创建数量<input name="quantity" type="number" min="1" max="50" step="1" value="10" required></label></form></section><section class="card inventory-card"><h2>最近激活授权</h2>${filters}${recent}${pagination}</section></section>`;
@@ -372,7 +386,7 @@ function authorizationDetailPage(path: string, csrfToken: string, detail: Author
 
   const revoke = detail.canRevoke ? `<p><a href="/${path}/authorizations/${detail.id}/revoke">撤销授权</a></p>` : '';
 
-  const identifierHeading = detail.tokenSuffix ? `链接末 8 位：${detail.tokenSuffix}` : '链接末 8 位：未知';
+  const identifierHeading = detail.tokenSuffix ? `链接末 3 位：${detail.tokenSuffix}` : '链接末 3 位：未知';
   // 头部卡片只保留授权状态、创建时间、领取时间（领取后）与撤销授权入口；
   // 领取期限可由领取时间加一天心算，获取额度由未消耗候选位置表达，均不再单独展示。
   const lifecycle = `<p>创建时间：${escapeHtml(formatDateTime(detail.createdAt, currentDate))}</p>${detail.claimedAt ? `<p>领取时间：${escapeHtml(formatDateTime(detail.claimedAt, currentDate))}</p>` : ''}`;
@@ -387,8 +401,8 @@ function authorizationRevocationConfirmationPage(path: string, csrfToken: string
     : detail.acquisition
       ? `<li><strong>当前地区：</strong>${escapeHtml(detail.acquisition.countryName)}</li><li><strong>当前激活状态：</strong>${detail.acquisition.status}</li>`
       : '<li><strong>当前激活状态：</strong>尚未获取号码</li>';
-  const identityLabel = '链接末 8 位';
-  const identityValue = detail.tokenSuffix ? `链接末 8 位：${detail.tokenSuffix}` : '链接末 8 位：未知';
+  const identityLabel = '链接末 3 位';
+  const identityValue = detail.tokenSuffix ? `链接末 3 位：${detail.tokenSuffix}` : '链接末 3 位：未知';
   const acquisitionCount = (detail.claimedAt || detail.candidates.length > 0) ? `<li><strong>已获取次数：</strong>${detail.acquisitionCount}</li>` : '';
   const content = `<section class="dashboard"><section class="card"><h2>确认撤销授权</h2><p class="error">撤销后此链接将立即失效，相关数据将被清理，此操作无法恢复。</p><ul class="summary"><li><strong>${identityLabel}：</strong>${escapeHtml(identityValue)}</li><li><strong>授权状态：</strong>${detail.status}</li>${activation}${acquisitionCount}<li><strong>撤销后：</strong>${escapeHtml(detail.revocationConsequence ?? '该激活授权已经不可撤销。')}</li></ul><form method="post" action="/${path}/authorizations/${detail.id}/revoke"><input type="hidden" name="csrf" value="${csrfToken}"><button class="danger" type="submit">确认撤销授权</button></form></section></section>`;
   return adminPage('确认撤销授权', '确认撤销授权', path, csrfToken, `/${path}/authorizations/${detail.id}`, '返回详情', content);
@@ -464,17 +478,17 @@ function recipientPage(token: string, view: RecipientAuthorizationView, message?
   if (view.state === 'available') {
     return htmlPage('OpenAI 短信激活', `<main class="recipient"><section class="panel"><h1>OpenAI</h1>${firstFlowHint}${errorMarkup}${acquisitionForm()}</section></main>`);
   }
-  if (view.state === 'claimed' && view.quotaExhaustedPromptUntil) {
-    const promptUntil = view.quotaExhaustedPromptUntil.toISOString();
-    const refreshDelay = Math.max(1_000, Math.ceil(view.quotaExhaustedPromptUntil.getTime() - Date.now()));
-    return htmlPage('OpenAI 短信激活', `<main class="recipient"><section class="panel"><h1>OpenAI</h1><p>可用号码次数已用尽，请联系发送者</p><ul class="facts"><li>提示结束时间：<span data-countdown="${escapeHtml(promptUntil)}" data-format="minutes-seconds">${escapeHtml(promptUntil)}</span></li></ul></section></main>${countdownScript}<script>setTimeout(()=>location.reload(),${refreshDelay});</script>`);
-  }
   if (view.state === 'claimed' && view.currentNumberActionInProgress) {
     const action = view.currentNumberActionInProgress === 'end' ? '正在结束使用' : '正在更换号码';
     return htmlPage('OpenAI 短信激活', `<main class="recipient"><section class="panel"><h1>OpenAI</h1><p>${action}</p></section></main><script>setTimeout(()=>location.reload(),5000)</script>`);
   }
   if (view.state === 'claimed' && view.activationTimeoutInProgress) {
     return htmlPage('OpenAI 短信激活', `<main class="recipient"><section class="panel"><h1>OpenAI</h1><p>正在确认号码状态</p></section></main><script>setTimeout(()=>location.reload(),5000)</script>`);
+  }
+  if (view.state === 'claimed' && view.verificationCode) {
+    const verificationMarkup = `<p class="number" id="verification-code">${escapeHtml(view.verificationCode)}</p><button type="button" data-copy-value="${escapeHtml(view.verificationCode)}" onclick="copyValue(this, this.dataset.copyValue)">复制验证码</button>`;
+    const verificationSection = `<section class="section-verification-result" aria-label="验证码">${verificationMarkup}</section>`;
+    return htmlPage('OpenAI 短信激活', `<main class="recipient"><section class="panel"><h1>OpenAI</h1>${errorMarkup}${verificationSection}</section></main>`);
   }
   if (view.state === 'claimed' && (view.phoneNumber || view.smsDelivered)) {
     const e164 = view.phoneNumber ? (view.phoneNumber.startsWith('+') ? view.phoneNumber : `+${view.phoneNumber}`) : undefined;
@@ -488,27 +502,16 @@ function recipientPage(token: string, view: RecipientAuthorizationView, message?
         : `<p class="number">${escapeHtml(formatInternationalNumber(e164))}</p><button type="button" data-copy-value="${escapeHtml(e164)}" onclick="copyValue(this, this.dataset.copyValue)">复制号码</button>`
       : '';
     const numberExpiryIso = view.numberExpiresAt?.toISOString();
-    const numberExpiryMarkup = !view.smsDelivered && numberExpiryIso
+    const numberExpiryMarkup = numberExpiryIso
       ? `<p class="number-expiry">号码有效至：还剩 <span data-countdown="${escapeHtml(numberExpiryIso)}" data-format="clock" data-expired-text="00:00（号码已过期）">${escapeHtml(numberExpiryIso)}</span></p>`
       : '';
 
     const currentNumberSection = `<section class="section-current-number" aria-label="当前号码">${countryMarkup}${numberMarkup}${numberExpiryMarkup}</section>`;
 
-    const guideMarkup = view.smsDelivered
-      ? ''
-      : `<div class="steps-guide"><p class="guide-title">💡 使用说明</p><p class="guide-copy">把号码填入验证界面，并点继续，然后点击下方按钮获取验证码。</p></div>`;
+    const guideMarkup = `<div class="steps-guide"><p class="guide-title">💡 使用说明</p><p class="guide-copy">把号码填入验证界面，并点继续，然后点击下方按钮获取验证码。</p></div>`;
 
     let verificationMarkup = '';
-    if (view.smsDelivered) {
-      const resultViewUntil = view.resultViewUntil?.toISOString();
-      const resultViewRemainingMarkup = resultViewUntil
-        ? `<p class="result-view-expiry">验证码可查看至：<span data-countdown="${escapeHtml(resultViewUntil)}" data-format="clock" data-expired-text="00:00（查看期已结束）">${escapeHtml(resultViewUntil)}</span></p>`
-        : '';
-      const delivery = view.verificationCode
-        ? `<p class="number" id="verification-code">${escapeHtml(view.verificationCode)}</p><button type="button" data-copy-value="${escapeHtml(view.verificationCode)}" onclick="copyValue(this, this.dataset.copyValue)">复制验证码</button>`
-        : '<p>短信已收到，暂时无法显示验证码，请联系发送者</p>';
-      verificationMarkup = `${delivery}${resultViewRemainingMarkup}`;
-    } else if (view.verificationRequestedAt || !view.currentNumberAction) {
+    if (view.verificationRequestedAt || !view.currentNumberAction) {
       // 已宣告开始等待，或处于非等待短信的过渡态（如结果待人工对账）：维持现有等待短信动画。
       verificationMarkup = `<div class="status-waiting"><span class="spinner"></span> 正在监听短信验证码...</div>`;
     } else {
@@ -520,41 +523,31 @@ function recipientPage(token: string, view: RecipientAuthorizationView, message?
     let actionPrompt = '';
     let actionButton = '';
 
-    if (!view.smsDelivered) {
-      const currentNumberAction = view.currentNumberAction;
-      const cancelAvailableIso = view.cancelAvailableAt?.toISOString();
-      if (currentNumberAction === 'replace') {
-        if (view.currentNumberActionAvailable) {
-          actionPrompt = '<p class="action-prompt">长时间未收到验证码，可点击更换号码</p>';
-          actionButton = `<form method="post" action="/a/${encodeURIComponent(token)}/replacement"><button type="submit">更换号码</button></form>`;
-        } else if (cancelAvailableIso) {
-          actionPrompt = `<p class="action-prompt"><span data-countdown="${escapeHtml(cancelAvailableIso)}" data-format="cancel-countdown" data-action="replace">${escapeHtml(cancelAvailableIso)}</span> 后可换号</p>`;
-          actionButton = '<button type="button" disabled>更换号码</button>';
-        }
-      } else if (currentNumberAction === 'end') {
-        if (view.currentNumberActionAvailable) {
-          actionPrompt = '<p class="action-prompt">仍长时间未收到验证码，可点击结束使用并联系管理员</p>';
-          actionButton = `<form method="post" action="/a/${encodeURIComponent(token)}/replacement"><button type="submit">结束使用</button></form>`;
-        } else if (cancelAvailableIso) {
-          actionPrompt = `<p class="action-prompt">再等 <span data-countdown="${escapeHtml(cancelAvailableIso)}" data-format="cancel-countdown" data-action="end">${escapeHtml(cancelAvailableIso)}</span></p>`;
-          actionButton = '<button type="button" disabled>结束使用</button>';
-        }
+    const currentNumberAction = view.currentNumberAction;
+    const cancelAvailableIso = view.cancelAvailableAt?.toISOString();
+    if (currentNumberAction === 'replace') {
+      if (view.currentNumberActionAvailable) {
+        actionPrompt = '<p class="action-prompt">长时间未收到验证码，可点击更换号码</p>';
+        actionButton = `<form method="post" action="/a/${encodeURIComponent(token)}/replacement"><button type="submit">更换号码</button></form>`;
+      } else if (cancelAvailableIso) {
+        actionPrompt = `<p class="action-prompt"><span data-countdown="${escapeHtml(cancelAvailableIso)}" data-format="cancel-countdown" data-action="replace">${escapeHtml(cancelAvailableIso)}</span> 后可换号</p>`;
+        actionButton = '<button type="button" disabled>更换号码</button>';
+      }
+    } else if (currentNumberAction === 'end') {
+      if (view.currentNumberActionAvailable) {
+        actionPrompt = '<p class="action-prompt">仍长时间未收到验证码，可点击结束使用并联系管理员</p>';
+        actionButton = `<form method="post" action="/a/${encodeURIComponent(token)}/replacement"><button type="submit">结束使用</button></form>`;
+      } else if (cancelAvailableIso) {
+        actionPrompt = `<p class="action-prompt">再等 <span data-countdown="${escapeHtml(cancelAvailableIso)}" data-format="cancel-countdown" data-action="end">${escapeHtml(cancelAvailableIso)}</span></p>`;
+        actionButton = '<button type="button" disabled>结束使用</button>';
       }
     }
 
-    const actionSection = view.smsDelivered
-      ? ''
-      : `<section class="section-action">${quotaMarkup(view.remainingNumberCount)}${actionPrompt}${actionButton}</section>`;
+    const actionSection = `<section class="section-action">${quotaMarkup(view.remainingNumberCount)}${actionPrompt}${actionButton}</section>`;
 
-    const refreshDelay = view.resultViewRemainingMs;
-    const refreshScript = view.smsDelivered && refreshDelay !== undefined
-      ? `<script>setTimeout(()=>location.reload(),${Math.max(1000, Math.ceil(refreshDelay))});</script>`
-      : '';
-    const pollingScript = (!view.smsDelivered || !view.verificationCode)
-      ? '<script>setTimeout(()=>location.reload(),5000)</script>'
-      : '';
+    const pollingScript = '<script>setTimeout(()=>location.reload(),5000)</script>';
 
-    return htmlPage('OpenAI 短信激活', `<main class="recipient"><section class="panel"><h1>OpenAI</h1>${errorMarkup}${currentNumberSection}${guideMarkup}${verificationSection}${actionSection}</section></main>${countdownScript}${pollingScript}${refreshScript}`);
+    return htmlPage('OpenAI 短信激活', `<main class="recipient"><section class="panel"><h1>OpenAI</h1>${errorMarkup}${currentNumberSection}${guideMarkup}${verificationSection}${actionSection}</section></main>${countdownScript}${pollingScript}`);
   }
   if (view.state === 'claimed' && view.acquisitionState) {
     const status = view.acquisitionState === 'manual' ? '号码状态待发送者处理' : '正在确认号码获取结果，请稍候';
@@ -619,42 +612,106 @@ function parseMaxPricePerNumber(value: string | undefined): number | undefined {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
 }
 
-function loginFailure(reply: FastifyReply, adminPath: string, statusCode: number, message: string): FastifyReply {
+function sessionScopedCookieOptions(isSecure: boolean) {
+  return {
+    maxAge: ADMIN_SESSION_MAX_AGE_SECONDS,
+    path: '/',
+    sameSite: 'strict',
+    secure: isSecure,
+  } as const;
+}
+
+function loginFailure(reply: FastifyReply, adminPath: string, statusCode: number, message: string, isSecure: boolean): FastifyReply {
   const csrfToken = randomToken();
-  setLoginCsrf(reply, csrfToken);
+  setLoginCsrf(reply, csrfToken, isSecure);
   return reply.code(statusCode).type('text/html; charset=utf-8').send(loginPage(adminPath, csrfToken, message));
 }
 
 function isSameOrigin(request: FastifyRequest, config: AppConfig): boolean {
-  return request.headers.origin === config.publicOrigin
-    || (request.headers.origin === 'null' && request.headers['sec-fetch-site'] === 'same-origin');
+  const origin = request.headers.origin;
+  const secFetchSite = request.headers['sec-fetch-site'];
+
+  // 跨站请求明确拒绝
+  if (secFetchSite === 'cross-site') {
+    return false;
+  }
+
+  const requestHost = request.headers.host;
+
+  // 1. 存在明确 Origin 请求头
+  if (origin && origin !== 'null') {
+    if (origin === config.publicOrigin) return true;
+    if (requestHost && (origin === `http://${requestHost}` || origin === `https://${requestHost}`)) {
+      return true;
+    }
+    return false;
+  }
+
+  // 2. 某些特殊沙箱环境 origin 为 'null'，结合 sec-fetch-site 校验
+  if (origin === 'null') {
+    return secFetchSite === 'same-origin';
+  }
+
+  // 3. 部分浏览器（如 Safari 等）同源表单 POST 不附加 Origin，降级使用 Referer
+  const referer = request.headers.referer;
+  if (referer) {
+    try {
+      const refererOrigin = new URL(referer).origin;
+      if (refererOrigin === config.publicOrigin) return true;
+      if (requestHost && (refererOrigin === `http://${requestHost}` || refererOrigin === `https://${requestHost}`)) {
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  // 4. 既无 Origin 也无 Referer 时，根据 Sec-Fetch-Site 判定
+  if (secFetchSite) {
+    return secFetchSite === 'same-origin' || secFetchSite === 'same-site' || secFetchSite === 'none';
+  }
+
+  // 5. 传统 HTTP 客户端在双重 CSRF Token 保护下放行
+  return true;
 }
 
-function setLoginCsrf(reply: FastifyReply, csrfToken: string): void {
+function setLoginCsrf(reply: FastifyReply, csrfToken: string, isSecure: boolean): void {
   reply.setCookie(CSRF_COOKIE, csrfToken, {
     httpOnly: false,
     maxAge: 600,
     path: '/',
     sameSite: 'strict',
-    secure: true,
+    secure: isSecure,
   });
 }
 
-function cookiesForSession(reply: FastifyReply, sessionId: string, csrfToken: string): void {
+function cookiesForSession(reply: FastifyReply, sessionId: string, csrfToken: string, isSecure: boolean): void {
   reply.setCookie(ADMIN_COOKIE, sessionId, {
+    ...sessionScopedCookieOptions(isSecure),
     httpOnly: true,
-    maxAge: ADMIN_SESSION_MAX_AGE_SECONDS,
-    path: '/',
-    sameSite: 'strict',
-    secure: true,
   });
   reply.setCookie(CSRF_COOKIE, csrfToken, {
+    ...sessionScopedCookieOptions(isSecure),
     httpOnly: false,
-    maxAge: ADMIN_SESSION_MAX_AGE_SECONDS,
-    path: '/',
-    sameSite: 'strict',
-    secure: true,
   });
+}
+
+// 状态筛选记忆写回：有生效状态则随会话过期语义重写 cookie，无状态（全部状态）则清除记忆。
+function setAdminListFilterCookie(reply: FastifyReply, status: AuthorizationListTopLevelStatus | undefined, isSecure: boolean): void {
+  if (status) {
+    reply.setCookie(ADMIN_LIST_FILTER_COOKIE, status, {
+      ...sessionScopedCookieOptions(isSecure),
+      httpOnly: true,
+    });
+  } else {
+    clearAdminListFilterCookie(reply);
+  }
+}
+
+// 清除状态筛选记忆：无状态列表请求写回、退出登录与重新登录（清除残留旧记忆）共用。
+function clearAdminListFilterCookie(reply: FastifyReply): void {
+  reply.clearCookie(ADMIN_LIST_FILTER_COOKIE, { path: '/' });
 }
 
 export interface AppDependencies {
@@ -663,6 +720,10 @@ export interface AppDependencies {
   tokenGenerator?: AuthorizationTokenGeneratorInput;
   /** 短信轮询独立调度器步长；默认 SMS_POLL_INTERVAL_MS（约 20 秒），测试可注入小间隔驱动回归锚。 */
   smsPollIntervalMs?: number;
+  /** HeroSMS 设置快照到期检查周期；快照自身控制五分钟刷新与失败退避。 */
+  heroSmsSettingsRefreshCheckMs?: number;
+  /** 应用创建时立即预热 HeroSMS 设置快照；生产入口开启，其他业务测试默认关闭。 */
+  heroSmsSettingsWarmup?: boolean;
 }
 
 export async function createApp(config: AppConfig, database = new Database(config.databaseUrl), dependencies: AppDependencies = {}): Promise<FastifyInstance> {
@@ -696,6 +757,7 @@ export async function createApp(config: AppConfig, database = new Database(confi
     pendingFinishTasks.add(task);
     void task.then(() => { pendingFinishTasks.delete(task); });
   };
+  if (dependencies.heroSmsSettingsWarmup) trackPromise(defaultCandidateLocations.refreshIfDue());
   let authorizationExpiryTimer: NodeJS.Timeout | undefined;
   let revocationCancellationTimer: NodeJS.Timeout | undefined;
   let cancellationConfirmationReconciliationTimer: NodeJS.Timeout | undefined;
@@ -915,7 +977,7 @@ export async function createApp(config: AppConfig, database = new Database(confi
   };
 
   app.addHook('onRequest', async (_request, reply) => {
-    reply.header('Referrer-Policy', 'no-referrer');
+    reply.header('Referrer-Policy', 'strict-origin-when-cross-origin');
     reply.header('X-Robots-Tag', 'noindex, nofollow, noarchive');
     reply.header('Cache-Control', 'no-store');
   });
@@ -971,15 +1033,21 @@ export async function createApp(config: AppConfig, database = new Database(confi
     return reply.code(200).send();
   });
 
+  const isSecure = config.publicOrigin.startsWith('https://');
   const adminRoot = `/${config.adminPath}`;
+  app.get(`${adminRoot}/login`, async (_request, reply) => {
+    return reply.redirect(adminRoot, 303);
+  });
   app.get<{ Querystring: { page?: string; status?: string; suffix?: string } }>(adminRoot, async (request, reply) => {
     const session = await authentication.sessionFor(request.cookies[ADMIN_COOKIE]);
     if (session) {
-      cookiesForSession(reply, session.id, session.csrfToken);
+      cookiesForSession(reply, session.id, session.csrfToken, isSecure);
+      const listQuery = parseAuthorizationListQuery(request.query, request.cookies[ADMIN_LIST_FILTER_COOKIE]);
+      setAdminListFilterCookie(reply, listQuery.status, isSecure);
       return reply.type('text/html; charset=utf-8').send(adminShell(
         config.adminPath,
         session.csrfToken,
-        await activationAuthorizations.list(parseAuthorizationListQuery(request.query)),
+        await activationAuthorizations.list(listQuery),
         undefined,
         await activationAuthorizations.listAcquisitionReconciliations(),
         dependencies.now?.() ?? new Date(),
@@ -987,7 +1055,7 @@ export async function createApp(config: AppConfig, database = new Database(confi
     }
 
     const csrfToken = randomToken();
-    setLoginCsrf(reply, csrfToken);
+    setLoginCsrf(reply, csrfToken, isSecure);
     return reply.type('text/html; charset=utf-8').send(loginPage(config.adminPath, csrfToken));
   });
 
@@ -1002,7 +1070,7 @@ export async function createApp(config: AppConfig, database = new Database(confi
     await scheduleNextPendingReplacementCancellation().catch(retryPendingReplacementCancellationScheduling);
     const detail = await activationAuthorizations.detail(request.params.id);
     if (!detail) return reply.code(404).type('text/plain; charset=utf-8').send('Not Found');
-    cookiesForSession(reply, session.id, session.csrfToken);
+    cookiesForSession(reply, session.id, session.csrfToken, isSecure);
     return reply.type('text/html; charset=utf-8').send(authorizationDetailPage(config.adminPath, session.csrfToken, detail, dependencies.now?.() ?? new Date()));
   });
 
@@ -1011,26 +1079,32 @@ export async function createApp(config: AppConfig, database = new Database(confi
     if (!session) return reply.code(404).type('text/plain; charset=utf-8').send('Not Found');
     const detail = await activationAuthorizations.detail(request.params.id);
     if (!detail || !detail.canRevoke) return reply.code(409).type('text/html; charset=utf-8').send(adminShell(config.adminPath, session.csrfToken, await activationAuthorizations.list({}), '该激活授权已经不可撤销。', [], dependencies.now?.() ?? new Date()));
-    cookiesForSession(reply, session.id, session.csrfToken);
+    cookiesForSession(reply, session.id, session.csrfToken, isSecure);
     return reply.type('text/html; charset=utf-8').send(authorizationRevocationConfirmationPage(config.adminPath, session.csrfToken, detail));
   });
 
   app.post<{ Body: LoginBody }>(`${adminRoot}/login`, async (request, reply) => {
     const csrfToken = csrfFrom(request);
-    if (!isSameOrigin(request, config) || !csrfToken || csrfToken !== request.cookies[CSRF_COOKIE]) {
-      return loginFailure(reply, config.adminPath, 403, '请求已被拒绝。');
+    const cookieCsrf = request.cookies[CSRF_COOKIE];
+    const sameOrigin = isSameOrigin(request, config);
+
+    if (!sameOrigin || !csrfToken || csrfToken !== cookieCsrf) {
+      process.stdout.write(`[auth][warn] 登录校验被拒绝: sameOrigin=${sameOrigin} (origin=${request.headers.origin}, referer=${request.headers.referer}, host=${request.headers.host}, sec-fetch-site=${request.headers['sec-fetch-site']}), csrfTokenPresent=${Boolean(csrfToken)}, cookieCsrfPresent=${Boolean(cookieCsrf)}, match=${csrfToken === cookieCsrf}\n`);
+      return loginFailure(reply, config.adminPath, 403, '请求已被拒绝。', isSecure);
     }
 
     try {
       const session = await authentication.createSession(request.body.password ?? '', request.ip);
       if (!session) {
-        return loginFailure(reply, config.adminPath, 401, '密码或请求无效。');
+        return loginFailure(reply, config.adminPath, 401, '密码或请求无效。', isSecure);
       }
-      cookiesForSession(reply, session.id, session.csrfToken);
+      cookiesForSession(reply, session.id, session.csrfToken, isSecure);
+      // 新登录会话从默认列表开始：清除残留的状态筛选记忆（含上一会话作废后遗留在浏览器里的旧记忆）。
+      clearAdminListFilterCookie(reply);
       return reply.redirect(adminRoot, 303);
     } catch (error) {
       if (error instanceof LoginRateLimitedError) {
-        return loginFailure(reply, config.adminPath, 429, '密码或请求无效。');
+        return loginFailure(reply, config.adminPath, 429, '密码或请求无效。', isSecure);
       }
       throw error;
     }
@@ -1210,7 +1284,7 @@ export async function createApp(config: AppConfig, database = new Database(confi
     if (!session) {
       return reply.code(404).type('text/plain; charset=utf-8').send('Not Found');
     }
-    cookiesForSession(reply, session.id, session.csrfToken);
+    cookiesForSession(reply, session.id, session.csrfToken, isSecure);
     const saved = request.query.saved === '1';
     try {
       const settings = await defaultCandidateLocations.settings();
@@ -1266,6 +1340,7 @@ export async function createApp(config: AppConfig, database = new Database(confi
     await authentication.revokeSession(session.id);
     reply.clearCookie(ADMIN_COOKIE, { path: '/' });
     reply.clearCookie(CSRF_COOKIE, { path: '/' });
+    clearAdminListFilterCookie(reply);
     return reply.redirect(adminRoot, 303);
   });
 
@@ -1298,6 +1373,11 @@ export async function createApp(config: AppConfig, database = new Database(confi
       .finally(() => { backgroundTasksRunning = false; });
   }, 60_000);
   expirationSweep.unref();
+  const heroSmsSettingsRefreshSweep = setInterval(() => {
+    if (closing) return;
+    trackPromise(defaultCandidateLocations.refreshIfDue());
+  }, dependencies.heroSmsSettingsRefreshCheckMs ?? 60_000);
+  heroSmsSettingsRefreshSweep.unref();
   // 短信轮询是 webhook 丢失时兜底恢复的唯一通道，脱离 60 秒通用后台扫描，
   // 由独立短间隔调度器按约 20 秒驱动；其余后台任务扫描频率不变。
   // sms_poll_after 推进步长与调度间隔一致，重复触发由运行中守卫与数据库提前推进共同兜住。
@@ -1320,12 +1400,14 @@ export async function createApp(config: AppConfig, database = new Database(confi
   app.addHook('onClose', async () => {
     closing = true;
     clearInterval(expirationSweep);
+    clearInterval(heroSmsSettingsRefreshSweep);
     clearInterval(smsPollSweep);
     if (authorizationExpiryTimer) clearTimeout(authorizationExpiryTimer);
     if (revocationCancellationTimer) clearTimeout(revocationCancellationTimer);
     if (cancellationConfirmationReconciliationTimer) clearTimeout(cancellationConfirmationReconciliationTimer);
     if (pendingReplacementCancellationTimer) clearTimeout(pendingReplacementCancellationTimer);
     await Promise.all(pendingFinishTasks);
+    await defaultCandidateLocations.waitForRefresh();
     await database.close();
   });
   return app;

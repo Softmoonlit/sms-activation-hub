@@ -70,7 +70,11 @@ async function createAuthorization(app: App, cookie: string, csrf: string): Prom
 
 test('桌面视口完成管理员登录、设置默认候选地区、预检确认和授权已创建页', async ({ browser }) => {
   const database = new Database(databaseUrl!);
-  const app = await createApp(config, database, { heroSms, now: () => new Date('2026-08-01T00:00:00.000Z') });
+  const app = await createApp(config, database, {
+    heroSms,
+    now: () => new Date('2026-08-01T00:00:00.000Z'),
+    heroSmsSettingsWarmup: true,
+  });
   await app.listen({ host: '127.0.0.1', port: 32124 });
   try {
     const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, permissions: ['clipboard-read', 'clipboard-write'] });
@@ -170,7 +174,7 @@ test('桌面视口管理员可以查看授权详情页和撤销确认页', async
   try {
     const { cookie, csrf, sessionValue, csrfValue } = await adminLogin(app);
     const token = await createAuthorization(app, cookie, csrf);
-    const suffix = token.slice(-8);
+    const suffix = token.slice(-3);
 
     const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
     const page = await context.newPage();
@@ -179,7 +183,7 @@ test('桌面视口管理员可以查看授权详情页和撤销确认页', async
       { name: 'admin_csrf', value: csrfValue, domain: '127.0.0.1', path: '/' },
     ]);
 
-    // 首页按链接末 8 位找到新建的授权
+    // 首页按链接末 3 位找到新建的授权
     await page.goto(`${origin}/${config.adminPath}`);
     const card = page.locator('article.authorization').filter({ hasText: suffix });
     await expect(card).toBeVisible();
@@ -198,7 +202,7 @@ test('桌面视口管理员可以查看授权详情页和撤销确认页', async
     // 进入撤销确认页
     await page.getByRole('link', { name: '撤销授权' }).click();
     await expect(page.locator('h1', { hasText: '确认撤销授权' })).toBeVisible();
-    await expect(page.getByText(`链接末 8 位：${suffix}`)).toBeVisible();
+    await expect(page.getByText(`链接末 3 位：${suffix}`)).toBeVisible();
     await expect(page.getByText('授权状态：')).toBeVisible();
     await expect(page.getByText('撤销后：')).toBeVisible();
     // 撤销确认框包含危险按钮
@@ -347,7 +351,7 @@ test('接收者页面不包含 HeroSMS、价格、库存、退款确认或内部
     // 3. 换号按钮不足两分钟禁用
     await expect(page.getByRole('button', { name: '更换号码' })).toBeDisabled();
 
-    // 4. 短信送达后（验证码显示状态）：极早送达时按钮与等待动画均不出现、验证码与复制验证码与结果查看期倒计时原地可见
+    // 4. 短信送达后（验证码显示状态）：极早送达时按钮与等待动画均不出现，仅验证码与复制验证码原地可见，无结果查看期倒计时
     const webhook = await app.inject({
       method: 'POST', url: `/${config.heroSmsWebhookPath}`,
       payload: {
@@ -359,7 +363,9 @@ test('接收者页面不包含 HeroSMS、价格、库存、退款确认或内部
     await page.reload();
     await expect(page.locator('#verification-code')).toBeVisible();
     await expect(page.getByRole('button', { name: '复制验证码' })).toBeVisible();
-    await expect(page.getByText(/^验证码可查看至：/)).toBeVisible();
+    await expect(page.locator('.section-current-number')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '复制号码' })).toHaveCount(0);
+    await expect(page.getByText(/^验证码可查看至：/)).toHaveCount(0);
     await expect(page.getByRole('button', { name: '点击获取验证码' })).toHaveCount(0);
     await expect(page.getByText('把号码填入验证界面，并点继续，然后点击下方按钮获取验证码')).toHaveCount(0);
     await expect(page.getByText('正在监听短信验证码...')).toHaveCount(0);
@@ -476,18 +482,14 @@ test('移动视口接收者页面各动态状态下控件和文本不溢出', as
     await page.clock.setFixedTime(new Date('2026-08-01T00:02:30.000Z'));
     await page.reload();
     await expect(page.getByText('654321', { exact: true })).toBeVisible();
-    await expect(page.getByText(/^验证码可查看至：05:00$/)).toBeVisible();
+    await expect(page.getByText(/^验证码可查看至：/)).toHaveCount(0);
     await expect(page.locator('.section-action')).toHaveCount(0);
     await expect(page.getByText(/剩余号码获取额度/)).toHaveCount(0);
     await expect(page.locator('.steps-guide')).toHaveCount(0);
     await expect(page.locator('.number-expiry')).toHaveCount(0);
-    const resultOrder = await Promise.all([
-      page.locator('.section-current-number').boundingBox(),
-      page.locator('.section-verification-result').boundingBox(),
-    ]);
-    assert.ok(resultOrder.every((box) => box !== null));
-    const [numberHeading, resultHeading] = resultOrder;
-    assert.ok(numberHeading!.y + numberHeading!.height <= resultHeading!.y);
+    await expect(page.locator('.section-current-number')).toHaveCount(0);
+    await expect(page.locator('.section-verification-result')).toBeVisible();
+    await expect(page.getByRole('button', { name: '复制验证码' })).toBeVisible();
     await assertNoOverflow(page, '验证码显示状态');
 
     await context.close();
@@ -650,7 +652,8 @@ test('桌面视口管理员库存列表：紧凑卡片、分页、状态筛选�
     const { cookie, csrf, sessionValue, csrfValue } = await adminLogin(app);
     await resetAuthorizationTables(database);
     const links = await createBatch(app, cookie, csrf, '25');
-    const searchSuffix = links[0]!.slice(-8);
+    // 挑选含字母的尾号作为搜索目标，保证可构造出与原串不同的大小写变体
+    const searchSuffix = links.map((link) => link.slice(-3)).find((suffix) => /[A-Za-z]/.test(suffix)) ?? links[0]!.slice(-3);
 
     const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
     const page = await context.newPage();
@@ -659,11 +662,13 @@ test('桌面视口管理员库存列表：紧凑卡片、分页、状态筛选�
       { name: 'admin_csrf', value: csrfValue, domain: '127.0.0.1', path: '/' },
     ]);
 
-    // 首页每页恰好 20 条，卡片只含后缀、状态与箭头
+    // 首页每页恰好 20 条，卡片只含后缀、状态、最新时间与箭头
     await page.goto(`${origin}/${config.adminPath}`);
     await expect(page.locator('article.authorization')).toHaveCount(20);
     await expect(page.locator('article.authorization .authorization-suffix').first()).toBeVisible();
     await expect(page.locator('article.authorization .authorization-status').first()).toHaveText('📋 待领取');
+    await expect(page.locator('article.authorization .authorization-time').first()).toBeVisible();
+    await expect(page.locator('article.authorization .authorization-time').first()).toHaveText('08-01 08:00');
     await expect(page.locator('article.authorization .authorization-detail').first()).toBeVisible();
     await expect(page.getByText('第 1 / 2 页')).toBeVisible();
     await assertNoOverflow(page, '库存列表第一页');
@@ -689,10 +694,14 @@ test('桌面视口管理员库存列表：紧凑卡片、分页、状态筛选�
     await page.getByRole('link', { name: '上一页' }).click();
     await expect(page).toHaveURL(`${origin}/${config.adminPath}?status=unclaimed`);
 
-    // 末 8 位精确搜索（大小写敏感）与状态筛选组合
-    await page.locator('input[name="suffix"]').fill(searchSuffix);
+    // 末 3 位精确搜索（忽略大小写）与状态筛选组合：混合大小写变体输入命中同一条
+    const mixedCaseSuffix = searchSuffix.replace(/[A-Za-z]/g, (char) => (char === char.toUpperCase() ? char.toLowerCase() : char.toUpperCase()));
+    assert.ok(mixedCaseSuffix !== searchSuffix, '翻转大小写后应不同于原尾号');
+    await page.locator('input[name="suffix"]').fill(mixedCaseSuffix);
     await page.getByRole('button', { name: '筛选' }).click();
-    await expect(page).toHaveURL(`${origin}/${config.adminPath}?status=unclaimed&suffix=${searchSuffix}`);
+    await expect(page).toHaveURL(`${origin}/${config.adminPath}?status=unclaimed&suffix=${mixedCaseSuffix}`);
+    // 筛选框回显用户输入原样（不做大小写归一化）
+    await expect(page.locator('input[name="suffix"]')).toHaveValue(mixedCaseSuffix);
     await expect(page.locator('article.authorization')).toHaveCount(1);
     await expect(page.locator('.authorization-suffix')).toHaveText(searchSuffix);
 
@@ -701,6 +710,56 @@ test('桌面视口管理员库存列表：紧凑卡片、分页、状态筛选�
     await page.getByRole('button', { name: '筛选' }).click();
     await expect(page.getByText('没有符合条件的激活授权。')).toBeVisible();
     await expect(page.locator('article.authorization')).toHaveCount(0);
+
+    await context.close();
+  } finally {
+    await app.close();
+  }
+});
+
+test('桌面视口状态筛选记忆：筛选进行中→详情→返回首页保持筛选→提交全部状态解除', async ({ browser }) => {
+  const database = new Database(databaseUrl!);
+  const app = await createApp(config, database, { heroSms, now: () => new Date('2026-08-01T00:00:00.000Z') });
+  await app.listen({ host: '127.0.0.1', port: 32124 });
+  try {
+    const { cookie, csrf, sessionValue, csrfValue } = await adminLogin(app);
+    await resetAuthorizationTables(database);
+    const links = await createBatch(app, cookie, csrf, '5');
+    // 其中两条改写为进行中，作为筛选目标
+    const inProgressSuffixes = links.slice(0, 2).map((link) => link.slice(-3));
+    const updated = await database.pool.query('UPDATE activation_authorizations SET status = $2 WHERE token_suffix = ANY($1::text[])', [inProgressSuffixes, 'in_progress']);
+    assert.equal(updated.rowCount, 2);
+
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    await context.addCookies([
+      { name: 'admin_session', value: sessionValue, domain: '127.0.0.1', path: '/' },
+      { name: 'admin_csrf', value: csrfValue, domain: '127.0.0.1', path: '/' },
+    ]);
+
+    // 初始无记忆：默认全部列表
+    await page.goto(`${origin}/${config.adminPath}`);
+    await expect(page.locator('article.authorization')).toHaveCount(5);
+
+    // 筛选"进行中"后点进一条详情
+    await page.locator('select[name="status"]').selectOption('in_progress');
+    await page.getByRole('button', { name: '筛选' }).click();
+    await expect(page.locator('article.authorization')).toHaveCount(2);
+    await page.locator('article.authorization').first().getByRole('link', { name: '查看详情' }).click();
+    await expect(page.locator('h1', { hasText: '激活授权详情' })).toBeVisible();
+
+    // 点"返回首页"→ 列表仍按"进行中"筛选且下拉框选中"进行中"
+    await page.getByRole('link', { name: '返回首页' }).click();
+    await expect(page).toHaveURL(`${origin}/${config.adminPath}`);
+    await expect(page.locator('article.authorization')).toHaveCount(2);
+    await expect(page.locator('select[name="status"]')).toHaveValue('in_progress');
+    await expect(page.locator('article.authorization .authorization-status').first()).toHaveText('🔄 进行中');
+
+    // 提交"全部状态"→ 回到默认列表、下拉框选中"全部状态"
+    await page.locator('select[name="status"]').selectOption('');
+    await page.getByRole('button', { name: '筛选' }).click();
+    await expect(page.locator('article.authorization')).toHaveCount(5);
+    await expect(page.locator('select[name="status"]')).toHaveValue('');
 
     await context.close();
   } finally {
@@ -757,7 +816,7 @@ test('桌面与移动视口管理员详情页：导航、待领取/领取后信�
     ], 0.11);
     const links = await createBatch(app, cookie, csrf, '1');
     const token = links[0]!;
-    const suffix = token.slice(-8);
+    const suffix = token.slice(-3);
 
     // 1. 桌面视口 - 待领取详情导航与裁剪
     const desktopContext = await browser.newContext({ viewport: { width: 1280, height: 800 } });
@@ -769,7 +828,7 @@ test('桌面与移动视口管理员详情页：导航、待领取/领取后信�
     await desktopPage.goto(`${origin}/${config.adminPath}`);
     await desktopPage.locator('article.authorization').first().getByRole('link', { name: '查看详情' }).click();
     await expect(desktopPage.locator('h1', { hasText: '激活授权详情' })).toBeVisible();
-    await expect(desktopPage.locator('h2', { hasText: `链接末 8 位：${suffix}` })).toBeVisible();
+    await expect(desktopPage.locator('h2', { hasText: `链接末 3 位：${suffix}` })).toBeVisible();
     await expect(desktopPage.getByText('授权状态：📋 待领取')).toBeVisible();
     await expect(desktopPage.getByText('创建时间：')).toBeVisible();
     await expect(desktopPage.getByRole('link', { name: '撤销授权' })).toBeVisible();
@@ -842,7 +901,7 @@ test('管理员详情供应商激活卡片显示接码耗时观测：成功号�
     const { cookie, csrf, sessionValue, csrfValue } = await adminLogin(app);
     const token = await createAuthorization(app, cookie, csrf);
     const authorization = await database.pool.query<{ id: string }>(
-      'SELECT id FROM activation_authorizations WHERE token_suffix = $1', [token.slice(-8)],
+      'SELECT id FROM activation_authorizations WHERE token_suffix = $1', [token.slice(-3)],
     );
     const authorizationId = authorization.rows[0]?.id; assert.ok(authorizationId);
     const now = new Date('2026-08-10T00:00:00.000Z');
