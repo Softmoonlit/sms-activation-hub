@@ -1,6 +1,6 @@
 import { Database, type DefaultCandidateLocation } from './database.js';
 import { MAX_CANDIDATE_POSITION_COUNT, MIN_CANDIDATE_POSITION_COUNT } from './candidate-position.js';
-import { budgetStockAtPrice, type HeroSms, type HeroSmsCountry, type HeroSmsOffer, HeroSmsResponseError } from './herosms.js';
+import { budgetStockAtPrice, type HeroSms, type HeroSmsCountry, type HeroSmsOffer } from './herosms.js';
 
 export interface CandidateLocation {
   id: number;
@@ -22,8 +22,6 @@ export interface CandidateLocationSettings {
   locations: CandidateLocation[];
   configurationComplete: boolean;
   heroSmsAvailable: boolean;
-  heroSmsStatus: 'ready' | 'refreshing' | 'stale' | 'loading' | 'unavailable';
-  heroSmsSyncedAt?: Date;
   maxPricePerNumber: number;
 }
 
@@ -39,34 +37,9 @@ export class MaxPricePerNumberValidationError extends Error {
   }
 }
 
-interface RemoteCandidateLocationSnapshot {
+interface RemoteCandidateLocationSettings {
   balance: number;
-  countries: HeroSmsCountry[];
-  offers: HeroSmsOffer[];
-  fetchedAt: Date;
-}
-
-const REMOTE_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
-const REMOTE_REFRESH_FAILURE_RETRY_MS = 30 * 1000;
-
-type RemoteSettingEndpoint = 'balance' | 'services' | 'countries' | 'offers';
-
-function remoteErrorKind(error: unknown): string {
-  if (error instanceof HeroSmsResponseError) return error.kind;
-  if (error instanceof CandidateLocationValidationError) return 'response';
-  return error instanceof Error && error.name ? error.name : 'unknown';
-}
-
-function logRemoteSettingRequest(
-  level: 'info' | 'warn' | 'error',
-  refreshId: number,
-  endpoint: RemoteSettingEndpoint,
-  outcome: 'success' | 'error',
-  durationMs: number,
-  error?: unknown,
-): void {
-  const kind = error ? ` kind=${remoteErrorKind(error)}` : '';
-  process.stdout.write(`[herosms][${level}] 设置刷新 ${refreshId} endpoint=${endpoint} outcome=${outcome} duration_ms=${durationMs}${kind}\n`);
+  locations: CandidateLocation[];
 }
 
 function completeConfiguration(locations: DefaultCandidateLocation[]): boolean {
@@ -92,13 +65,6 @@ function queryableLocation(location: CandidateLocation | undefined): location is
 }
 
 export class DefaultCandidateLocations {
-  private remoteSnapshot?: RemoteCandidateLocationSnapshot;
-  private refreshPromise?: Promise<RemoteCandidateLocationSnapshot>;
-  private refreshSettledPromise?: Promise<void>;
-  private refreshSequence = 0;
-  private nextRefreshAt = 0;
-  private lastRefreshFailed = false;
-
   constructor(
     private readonly database: Database,
     private readonly heroSms: HeroSms,
@@ -116,38 +82,12 @@ export class DefaultCandidateLocations {
       configurationComplete: completeConfiguration(configuredLocations),
       maxPricePerNumber,
     };
-    void this.refreshIfDue();
-    const snapshot = this.remoteSnapshot;
-    if (!snapshot) {
-      return {
-        ...base,
-        heroSmsAvailable: false,
-        heroSmsStatus: this.refreshPromise && !this.lastRefreshFailed ? 'loading' : 'unavailable',
-        locations: [],
-      };
-    }
-    const status = this.lastRefreshFailed ? 'stale' : this.refreshPromise ? 'refreshing' : 'ready';
-    return {
-      ...base,
-      balance: snapshot.balance,
-      locations: this.locationsWithOffers(snapshot.countries, snapshot.offers, maxPricePerNumber),
-      heroSmsAvailable: true,
-      heroSmsStatus: status,
-      heroSmsSyncedAt: snapshot.fetchedAt,
-    };
-  }
-
-  async refreshIfDue(): Promise<void> {
-    if (!this.refreshPromise && Date.now() < this.nextRefreshAt) return;
     try {
-      await this.startRefresh();
+      const remote = await this.remoteSettings(maxPricePerNumber);
+      return { ...base, ...remote, heroSmsAvailable: true };
     } catch {
-      // 页面读取使用数据库配置或上一份完整快照降级；失败细节已按接口记录。
+      return { ...base, heroSmsAvailable: false, locations: [] };
     }
-  }
-
-  async waitForRefresh(): Promise<void> {
-    await this.refreshSettledPromise;
   }
 
   async replace(countryIds: number[], maxPricePerNumber: number): Promise<void> {
@@ -174,9 +114,8 @@ export class DefaultCandidateLocations {
   }
 
   private async completeSelectedLocations(countryIds: number[], maxPricePerNumber: number): Promise<{ countryId: number; countryName: string }[]> {
-    const snapshot = await this.startRefresh();
-    const locations = this.locationsWithOffers(snapshot.countries, snapshot.offers, maxPricePerNumber);
-    const locationById = new Map(locations.map((location) => [location.id, location]));
+    const remote = await this.remoteSettings(maxPricePerNumber);
+    const locationById = new Map(remote.locations.map((location) => [location.id, location]));
     const selected = countryIds.map((countryId) => locationById.get(countryId));
     return selected.map((location) => {
       if (!queryableLocation(location)) throw new CandidateLocationValidationError();
@@ -184,72 +123,19 @@ export class DefaultCandidateLocations {
     });
   }
 
-  private startRefresh(): Promise<RemoteCandidateLocationSnapshot> {
-    if (this.refreshPromise) return this.refreshPromise;
-    const refreshId = ++this.refreshSequence;
-    const refresh = this.createRemoteSnapshotRefresh(refreshId);
-    const pending = refresh.result.then((snapshot) => {
-      this.remoteSnapshot = snapshot;
-      this.lastRefreshFailed = false;
-      this.nextRefreshAt = Date.now() + REMOTE_REFRESH_INTERVAL_MS;
-      return snapshot;
-    }, (error: unknown) => {
-      this.lastRefreshFailed = true;
-      this.nextRefreshAt = Date.now() + REMOTE_REFRESH_FAILURE_RETRY_MS;
-      throw error;
-    });
-    this.refreshPromise = pending;
-    const settled = refresh.settled.finally(() => {
-      if (this.refreshPromise === pending) {
-        this.refreshPromise = undefined;
-        this.refreshSettledPromise = undefined;
-      }
-    });
-    this.refreshSettledPromise = settled;
-    return pending;
-  }
-
-  private createRemoteSnapshotRefresh(refreshId: number): {
-    result: Promise<RemoteCandidateLocationSnapshot>;
-    settled: Promise<void>;
-  } {
-    const requests = [
-      this.measuredRequest(refreshId, 'balance', () => this.heroSms.balance()),
-      this.measuredRequest(refreshId, 'services', async () => {
-        const services = await this.heroSms.services();
-        if (!services.some((service) => service.code === this.openAiServiceCode)) {
-          throw new CandidateLocationValidationError();
-        }
-        return services;
-      }),
-      this.measuredRequest(refreshId, 'countries', () => this.heroSms.countries()),
-      this.measuredRequest(refreshId, 'offers', () => this.heroSms.offers()),
-    ] as const;
-    const result = Promise.all(requests).then(([balance, _services, countries, offers]) => ({
-      balance,
-      countries,
-      offers,
-      fetchedAt: new Date(),
-    }));
-    const settled = Promise.allSettled(requests).then(() => undefined);
-    return { result, settled };
-  }
-
-  private async measuredRequest<T>(
-    refreshId: number,
-    endpoint: RemoteSettingEndpoint,
-    request: () => Promise<T>,
-  ): Promise<T> {
-    const startedAt = Date.now();
-    try {
-      const result = await request();
-      logRemoteSettingRequest('info', refreshId, endpoint, 'success', Date.now() - startedAt);
-      return result;
-    } catch (error) {
-      const level = remoteErrorKind(error) === 'response' ? 'error' : 'warn';
-      logRemoteSettingRequest(level, refreshId, endpoint, 'error', Date.now() - startedAt, error);
-      throw error;
+  private async remoteSettings(maxPricePerNumber: number): Promise<RemoteCandidateLocationSettings> {
+    const [balance, services, countries, offers] = await Promise.all([
+      this.heroSms.balance(),
+      this.heroSms.services(),
+      this.heroSms.countries(),
+      this.heroSms.offers(),
+    ]);
+    if (!services.some((service) => service.code === this.openAiServiceCode)) {
+      throw new CandidateLocationValidationError();
     }
+
+    const locations = this.locationsWithOffers(countries, offers, maxPricePerNumber);
+    return { balance, locations };
   }
 
   private locationsWithOffers(

@@ -7,19 +7,6 @@ function jsonForScript(value: unknown): string {
   return (serialized ?? 'null').replace(/[<>&]/g, (character) => ({ '<': '\\u003c', '>': '\\u003e', '&': '\\u0026' })[character] ?? character);
 }
 
-function formatHeroSmsSyncedAt(value: Date): string {
-  return new Intl.DateTimeFormat('zh-CN', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
-  }).format(value);
-}
-
 function comboboxMarkup(position: number, selectedId?: number, label = '', template = false): string {
   const selectedName = escapeHtml(label);
   const inputClass = selectedName ? ' cb-selected' : '';
@@ -61,19 +48,9 @@ export function candidateLocationSettingsContent(
   const savedBadge = saved
     ? `<span id="save-toast" role="status" aria-live="polite" style="margin-left:.75rem;color:#166534;font-size:.875rem">✓ 已保存</span><script>(()=>{setTimeout(()=>{const t=document.getElementById('save-toast');if(t)t.remove();history.replaceState(null,'',location.pathname);},3000);})();<\/script>`
     : '';
-  let heroStatus: string;
-  if (settings.heroSmsStatus === 'ready') {
-    heroStatus = '<p><strong>HeroSMS 已连接</strong></p>';
-  } else if (settings.heroSmsStatus === 'refreshing' && settings.heroSmsSyncedAt) {
-    heroStatus = `<p role="status">HeroSMS 正在后台刷新；当前显示 ${escapeHtml(formatHeroSmsSyncedAt(settings.heroSmsSyncedAt))} 的最近成功数据。</p>`;
-  } else if (settings.heroSmsStatus === 'stale' && settings.heroSmsSyncedAt) {
-    heroStatus = `<p class="error" role="status">HeroSMS 最近一次后台刷新失败，将自动重试；当前显示 ${escapeHtml(formatHeroSmsSyncedAt(settings.heroSmsSyncedAt))} 的最近成功数据，余额、报价和库存可能已变化。</p>`;
-  } else if (settings.heroSmsStatus === 'loading') {
-    heroStatus = '<p role="status">正在后台读取 HeroSMS 设置；以下暂时显示数据库中已保存的候选位置。</p>';
-  } else {
-    heroStatus = '<p class="error" role="alert">暂时无法读取 HeroSMS 设置；以下仅显示数据库中已保存的候选位置。</p>';
-  }
-  heroStatus += savedBadge;
+  const heroStatus = settings.heroSmsAvailable
+    ? `<p><strong>HeroSMS 已连接</strong>${savedBadge}</p>`
+    : `<p class="error" role="alert">暂时无法读取 HeroSMS 设置；以下仅显示数据库中已保存的候选位置。</p>${savedBadge}`;
   const balanceMarkup = settings.balance === undefined ? '' : `<p>余额：${settings.balance.toFixed(2)}</p>`;
   const configurationWarning = settings.configurationComplete
     ? ''

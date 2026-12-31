@@ -4,7 +4,7 @@ import { readConfig } from './config.js';
 import { createApp } from './app.js';
 
 const config = readConfig();
-const app = await createApp(config, undefined, { heroSmsSettingsWarmup: true });
+const app = await createApp(config);
 
 try {
   await app.listen({ host: '0.0.0.0', port: config.port });
