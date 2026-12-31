@@ -6434,20 +6434,18 @@ if (!databaseUrl) {
         });
         assert.equal(replacing.statusCode, 202);
       }
-      // 第一条记录打上未到期重试期限（模拟此前对账未收敛后延后），第二条保持到期。
-      await seeding.database.pool.query(
-        `UPDATE supplier_activations SET cancellation_retry_after = $2
-         WHERE provider_activation_id = $1`,
-        [firstId, new Date(now.getTime() + 10 * 60_000)],
-      );
-      // 全路径唤醒（issue #07）下专用调度器已按到期时间对两条记录各执行过一轮对账：
-      // 显式把第二条恢复为到期状态，保持“一条未到期、一条已到期”的测试前提。
-      await seeding.database.pool.query(
-        `UPDATE supplier_activations SET cancellation_retry_after = NULL
-         WHERE provider_activation_id = $1`,
-        [secondId],
-      );
     } finally { await seeding.app.close(); }
+
+    // 等准备数据的应用关闭后再固定重试期限，避免它的后台对账把第二条重新延后。
+    const fixtures = new Database(databaseUrl!);
+    try {
+      await fixtures.pool.query(
+        `UPDATE supplier_activations
+         SET cancellation_retry_after = CASE WHEN provider_activation_id = $1 THEN $3::timestamptz END
+         WHERE provider_activation_id IN ($1, $2)`,
+        [firstId, secondId, new Date(now.getTime() + 10 * 60_000)],
+      );
+    } finally { await fixtures.close(); }
 
     // 阶段二：重启应用触发启动对账；后台扫描与启动对账调用同一对账入口，共享同一资格规则。
     const statusCalls: string[] = [];
