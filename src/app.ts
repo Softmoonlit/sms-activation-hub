@@ -176,8 +176,13 @@ function htmlPage(title: string, content: string): string {
     .shell form button { margin: 0; background: #52616b; }
     .settings { max-width: 560px; padding: 32px 0; }
     .settings form { display: grid; gap: 16px; }
-    #candidate-locations { display: grid; gap: 16px; }
+    #candidate-locations { display: grid; gap: 16px; position: relative; }
     .settings form button { justify-self: start; background: #117a65; }
+    .candidate-row { position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: end; gap: 8px; }
+    .settings form .candidate-handle { background: #eaf3f1; color: #20524a; padding: 0 10px; height: 42px; cursor: grab; touch-action: none; }
+    .settings form .candidate-handle:active { cursor: grabbing; }
+    .candidate-row.is-dragging { z-index: 2; }
+    .candidate-row.is-dragging::before { content: ''; position: absolute; inset: -5px -6px; z-index: -1; pointer-events: none; border-radius: 8px; background: #fff; box-shadow: 0 5px 16px #17202a26; }
     .empty { padding: 32px 0; color: #53616c; }
     .dashboard { display: grid; gap: 28px; padding: 28px 0; }
     .card { background: #fff; border: 1px solid #d7dde1; border-radius: 6px; padding: 22px; }
@@ -215,7 +220,6 @@ function htmlPage(title: string, content: string): string {
     .country .calling-code { color: #53616c; font-size: 13px; font-weight: 500; }
     .number { margin: 12px 0; color: #17202a; font-size: clamp(28px, 8vw, 40px); font-weight: 700; letter-spacing: .02em; overflow-wrap: anywhere; }
     .number-expiry { color: #53616c; font-size: 14px; margin: 12px 0 0; }
-    .quota-info { color: #53616c; font-size: 14px; margin: 0 0 4px; font-weight: 500; }
     .action-prompt { color: #53616c; font-size: 14px; margin: 0 0 8px; line-height: 1.55; overflow-wrap: anywhere; }
     .facts { display: grid; gap: 10px; margin: 20px 0; padding: 0; list-style: none; color: #53616c; }
     .recipient button { width: 100%; }
@@ -347,7 +351,7 @@ function activationObservationMarkup(activation: {
 function authorizationDetailPage(path: string, csrfToken: string, detail: AuthorizationDetail, currentDate: Date): string {
   const isUnclaimedDetail = detail.status === '待领取' && !detail.claimedAt && detail.candidates.length === 0 && detail.activations.length === 0;
 
-  // 供应商激活卡片：当前激活高亮行、对账中的号码获取进行中行、历史激活行、未消耗候选位置占位行。
+  // 供应商激活卡片展示当前激活、对账中的请求和历史取号结果。
   const numberExpiryIso = detail.activation ? detail.activation.numberExpiresAt.toISOString() : '';
   const numberRemaining = detail.activation
     ? (detail.activation.numberExpiresAtCountdown
@@ -363,16 +367,13 @@ function authorizationDetailPage(path: string, csrfToken: string, detail: Author
   const historyRows = detail.activations
     .filter((activation) => !detail.activation || activation.providerActivationId !== detail.activation.providerActivationId)
     .map((activation) => `<li><strong>位置 ${activation.position} · ${escapeHtml(activation.countryName)}：</strong>${activationStatusLabel(activation.status)}，获取时间 ${escapeHtml(formatDateTime(activation.acquiredAt, currentDate))}，激活 ID ${escapeHtml(activation.providerActivationId)}，费用 ${activation.activationCost.toFixed(2)} ${escapeHtml(formatCurrency(activation.currency))}${activation.refundConfirmed !== undefined ? `，已确认退款 ${activation.refundConfirmed.toFixed(2)} ${escapeHtml(formatCurrency(activation.currency))}` : ''}${activation.refundPending ? '，退款确认待处理 ⚠️' : ''}，<strong>完整号码：</strong>${activation.phoneNumber ? escapeHtml(activation.phoneNumber) : '（已删除）'}${activationObservationMarkup(activation, currentDate)}</li>`).join('');
-  const unusedPositionRows = detail.candidates
-    .filter((candidate) => !candidate.used)
-    .map((candidate) => {
+  const unsuccessfulAttemptRows = detail.candidates
+    .flatMap((candidate) => {
       const result = candidate.recentAcquisitionResult;
-      const resultMarkup = result
-        ? `，${escapeHtml(acquisitionResultLabel(result))} · ${escapeHtml(formatDateTime(result.determinedAt, currentDate))}`
-        : '';
-      return `<li><strong>位置 ${candidate.position} · ${escapeHtml(candidate.countryName)}：</strong>⬜ 未消耗${resultMarkup}</li>`;
+      if (!result) return [];
+      return `<li><strong>位置 ${candidate.position} · ${escapeHtml(candidate.countryName)}：</strong>未取得号码，${escapeHtml(acquisitionResultLabel(result))} · ${escapeHtml(formatDateTime(result.determinedAt, currentDate))}</li>`;
     }).join('');
-  const activationListItems = [currentActivationRow, acquisitionRow, historyRows, unusedPositionRows].filter((markup) => markup !== '').join('');
+  const activationListItems = [currentActivationRow, acquisitionRow, historyRows, unsuccessfulAttemptRows].filter((markup) => markup !== '').join('');
   const activations = activationListItems === '' ? '<p>尚无供应商激活。</p>' : `<ul class="summary">${activationListItems}</ul>`;
   const unrecognizedSmsText = detail.activation?.unrecognizedSmsText ?? detail.unrecognizedSmsText;
   const activationSection = !isUnclaimedDetail && (detail.candidates.length > 0 || detail.activations.length > 0)
@@ -388,7 +389,6 @@ function authorizationDetailPage(path: string, csrfToken: string, detail: Author
 
   const identifierHeading = detail.tokenSuffix ? `链接末 3 位：${detail.tokenSuffix}` : '链接末 3 位：未知';
   // 头部卡片只保留授权状态、创建时间、领取时间（领取后）与撤销授权入口；
-  // 领取期限可由领取时间加一天心算，获取额度由未消耗候选位置表达，均不再单独展示。
   const lifecycle = `<p>创建时间：${escapeHtml(formatDateTime(detail.createdAt, currentDate))}</p>${detail.claimedAt ? `<p>领取时间：${escapeHtml(formatDateTime(detail.claimedAt, currentDate))}</p>` : ''}`;
 
   const content = `<section class="dashboard"><section class="card"><h2>${escapeHtml(identifierHeading)}</h2>${authorizationStatusMarkup(detail.status, detail.endedReason, detail.endedAt, currentDate)}${lifecycle}${revoke}</section>${activationSection}${costSection}</section>${COUNTDOWN_SCRIPT}`;
@@ -471,10 +471,6 @@ function recipientPage(token: string, view: RecipientAuthorizationView, message?
   const firstFlowHint = !view.hasAcquiredNumber ? '<p>获取号码后，请在 24 小时内使用</p>' : '';
   const countdownScript = COUNTDOWN_SCRIPT;
   const acquisitionForm = (label = '获取号码') => `<form method="post" action="${action}" onsubmit="const button=this.querySelector('button');button.disabled=true;button.textContent='正在获取号码'"><button type="submit">${label}</button></form>`;
-  const quotaMarkup = (remainingNumberCount?: number) => {
-    if (remainingNumberCount === undefined) throw new Error('可操作的接收者页面缺少剩余号码获取额度');
-    return `<p class="quota-info">剩余号码获取额度：${remainingNumberCount}${remainingNumberCount > 0 ? ' · 实际能否获取取决于供应商库存' : ''}</p>`;
-  };
   if (view.state === 'available') {
     return htmlPage('OpenAI 短信激活', `<main class="recipient"><section class="panel"><h1>OpenAI</h1>${firstFlowHint}${errorMarkup}${acquisitionForm()}</section></main>`);
   }
@@ -543,7 +539,7 @@ function recipientPage(token: string, view: RecipientAuthorizationView, message?
       }
     }
 
-    const actionSection = `<section class="section-action">${quotaMarkup(view.remainingNumberCount)}${actionPrompt}${actionButton}</section>`;
+    const actionSection = actionButton ? `<section class="section-action">${actionPrompt}${actionButton}</section>` : '';
 
     const pollingScript = '<script>setTimeout(()=>location.reload(),5000)</script>';
 
@@ -553,11 +549,11 @@ function recipientPage(token: string, view: RecipientAuthorizationView, message?
     const status = view.acquisitionState === 'manual' ? '号码状态待发送者处理' : '正在确认号码获取结果，请稍候';
     return htmlPage('OpenAI 短信激活', `<main class="recipient"><section class="panel"><h1>OpenAI</h1>${firstFlowHint}<p>${status}</p></section></main>`);
   }
-  const terminalMessage = view.remainingNumberCount === 0
+  const terminalMessage = view.legacyQuotaExhausted
     ? '<p>可用号码次数已用尽，请联系发送者</p>'
     : view.nextNumberAvailable
-      ? `<p>号码已过期</p>${quotaMarkup(view.remainingNumberCount)}` + acquisitionForm('获取下一个号码')
-      : `${firstFlowHint}${quotaMarkup(view.remainingNumberCount)}${acquisitionForm()}`;
+      ? '<p>号码已过期</p>' + acquisitionForm('获取下一个号码')
+      : firstFlowHint + acquisitionForm();
   return htmlPage('OpenAI 短信激活', `<main class="recipient"><section class="panel"><h1>OpenAI</h1>${errorMarkup}${terminalMessage}</section></main>`);
 }
 
@@ -976,8 +972,10 @@ export async function createApp(config: AppConfig, database = new Database(confi
     return view;
   };
 
-  app.addHook('onRequest', async (_request, reply) => {
-    reply.header('Referrer-Policy', 'strict-origin-when-cross-origin');
+  app.addHook('onRequest', async (request, reply) => {
+    const isRecipientRoute = request.routeOptions.url?.startsWith('/a/');
+    // 授权链接包含访问凭据，接收者页面发出的表单和导航不携带 Referer。
+    reply.header('Referrer-Policy', isRecipientRoute ? 'no-referrer' : 'strict-origin-when-cross-origin');
     reply.header('X-Robots-Tag', 'noindex, nofollow, noarchive');
     reply.header('Cache-Control', 'no-store');
   });

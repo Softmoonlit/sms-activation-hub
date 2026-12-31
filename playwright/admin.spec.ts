@@ -126,6 +126,25 @@ test('桌面视口完成管理员登录、设置默认候选地区、预检确�
       await candidate.fill(countryName);
       await page.getByRole('option', { name: countryName }).click();
     }
+    const handle = (position: number) => page.getByRole('button', { name: `调整候选地区 ${position}的顺序` });
+    const selection = (position: number) => page.getByRole('textbox', { name: `候选地区 ${position}`, exact: true });
+    await handle(1).scrollIntoViewIfNeeded();
+    const sourceBox = await handle(3).boundingBox();
+    const targetBox = await handle(1).boundingBox();
+    assert.ok(sourceBox && targetBox);
+    const grabX = sourceBox.x + sourceBox.width / 2;
+    const grabY = sourceBox.y + sourceBox.height / 2;
+    await page.mouse.move(grabX, grabY);
+    await page.mouse.down();
+    await page.mouse.move(grabX, grabY - 20);
+    expect((await handle(3).boundingBox())?.y).toBeCloseTo(sourceBox.y - 20, 0);
+    await page.mouse.move(grabX, targetBox.y + targetBox.height / 2, { steps: 8 });
+    await page.mouse.up();
+    await expect(selection(1)).toHaveValue(/法国/);
+    await expect(selection(2)).toHaveValue(/美国/);
+    await expect(selection(3)).toHaveValue(/英国/);
+    await handle(3).press('ArrowUp');
+    await expect(selection(2)).toHaveValue(/英国/);
     await page.getByLabel('每号最高价').fill('0.15');
     await page.getByRole('button', { name: '保存默认候选地区' }).click();
     // 保存后重定向回设置页，候选地区已保存
@@ -133,6 +152,9 @@ test('桌面视口完成管理员登录、设置默认候选地区、预检确�
     await expect(page.getByRole('status')).toHaveText('✓ 已保存');
     await expect(page.getByLabel('候选位置数量')).toHaveValue('10');
     await expect(page.getByLabel('每号最高价')).toHaveValue('0.15');
+    await expect(selection(1)).toHaveValue(/法国/);
+    await expect(selection(2)).toHaveValue(/英国/);
+    await expect(selection(3)).toHaveValue(/美国/);
 
     // 返回首页，进入批量数量确认页
     await page.getByRole('link', { name: '返回首页' }).click();
@@ -551,13 +573,17 @@ test('浏览器网络和应用日志不包含 token、Cookie、号码、验证�
     page.on('request', (req) => requestUrls.push(req.url()));
 
     await page.goto(`${origin}/a/${token}`);
+    const numberRequest = page.waitForRequest((request) =>
+      request.method() === 'POST' && request.url() === `${origin}/a/${token}/numbers`);
     await page.getByRole('button', { name: '获取号码' }).click();
+    const requestHeaders = await (await numberRequest).allHeaders();
+    assert.ok(!requestHeaders.referer, '取号表单不应发送包含授权链接的 Referer');
     await expect(page.locator('.number')).toBeVisible();
 
     // 验证：网络请求 URL 中不包含完整号码
     const phoneDigits = '442079460777';
     for (const url of requestUrls) {
-      assert.ok(!url.includes(phoneDigits), `请求 URL 不应包含完整号码：${url}`);
+      assert.ok(!url.includes(phoneDigits), '请求 URL 不应包含完整号码');
     }
 
     // 验证接收者页面的响应头包含正确的安全策略
@@ -852,8 +878,8 @@ test('桌面与移动视口管理员详情页：导航、待领取/领取后信�
     await expect(desktopPage.getByRole('heading', { name: '候选地区', level: 2 })).toHaveCount(0);
     await expect(desktopPage.getByRole('heading', { name: '当前供应商激活', level: 2 })).toHaveCount(0);
     await expect(desktopPage.getByText('位置 1 · 美国：')).toBeVisible();
-    await expect(desktopPage.getByText('位置 2 · 英国：⬜ 未消耗')).toBeVisible();
-    await expect(desktopPage.getByText('位置 3 · 法国：⬜ 未消耗')).toBeVisible();
+    await expect(desktopPage.getByText('位置 2 · 英国：')).toHaveCount(0);
+    await expect(desktopPage.getByText('位置 3 · 法国：')).toHaveCount(0);
     await expect(desktopPage.getByText('完整号码：+442079460777')).toBeVisible();
     await assertNoOverflow(desktopPage, '桌面进行中详情页');
 

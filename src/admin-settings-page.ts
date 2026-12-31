@@ -20,13 +20,17 @@ function formatHeroSmsSyncedAt(value: Date): string {
   }).format(value);
 }
 
-function comboboxMarkup(position: number, selectedId?: number, label = '', template = false): string {
+function comboboxMarkup(position?: number, selectedId?: number, label = ''): string {
   const selectedName = escapeHtml(label);
   const inputClass = selectedName ? ' cb-selected' : '';
-  const id = template ? '' : `cb${position}`;
-  const ariaLabel = template ? '' : `候选地区 ${position + 1}`;
-  const name = template ? '' : `candidate${position + 1}`;
-  return `<label>候选地区 ${position + 1}<div class="cb" id="${id}"><input class="cb-input${inputClass}" type="text" value="${selectedName}" placeholder="输入地区名称搜索并选择…" autocomplete="off" aria-label="${ariaLabel}" aria-haspopup="listbox"><button type="button" class="cb-clear" tabindex="-1" title="清除选择">✕</button><input type="hidden" name="${name}" value="${selectedId ?? ''}"><ul class="cb-list" role="listbox"></ul></div></label>`;
+  const fieldName = position === undefined ? '' : ` name="candidate${position}"`;
+  const positionLabel = position === undefined ? '候选地区' : `候选地区 ${position}`;
+  return `<div class="candidate-row">
+    <button type="button" class="candidate-handle" aria-label="调整${positionLabel}的顺序" title="拖动排序，或按方向键移动">↕</button>
+    <label><span class="candidate-label">${positionLabel}</span>
+      <div class="cb"><input class="cb-input${inputClass}" type="text" value="${selectedName}" placeholder="输入地区名称搜索并选择…" autocomplete="off" aria-label="${positionLabel}" aria-haspopup="listbox"><button type="button" class="cb-clear" tabindex="-1" title="清除选择">✕</button><input type="hidden"${fieldName} value="${selectedId ?? ''}"><ul class="cb-list" role="listbox"></ul></div>
+    </label>
+  </div>`;
 }
 
 export function candidateLocationSettingsContent(
@@ -44,19 +48,224 @@ export function candidateLocationSettingsContent(
   const configuredByPosition = new Map(settings.configuredLocations.map((location) => [location.position, location]));
   const candidateCount = settings.configurationComplete ? settings.configuredLocations.length : MIN_CANDIDATE_POSITION_COUNT;
   const configuredPositions = Array.from({ length: candidateCount }, (_, index) => configuredByPosition.get(index + 1));
-  const initialIds = jsonForScript(configuredPositions.map((location) => location?.countryId ?? null));
   const initialLabels = configuredPositions.map((configured) => {
     const selectedLocation = configured ? settings.locations.find((location) => location.id === configured.countryId) : undefined;
     return configured?.countryName
       ? `${configured.countryName}${selectedLocation ? `，${selectedLocation.defaultPrice === undefined || selectedLocation.budgetStock === undefined ? '暂无报价' : `默认价 ${selectedLocation.defaultPrice.toString()}，预算内可取 ${selectedLocation.budgetStock}`}` : `，地区 ID ${configured.countryId}`}`
       : '';
   });
-  const initialLabelsJson = jsonForScript(initialLabels);
-  const comboboxes = configuredPositions.map((location, position) => comboboxMarkup(position, location?.countryId, initialLabels[position])).join('');
+  const comboboxes = configuredPositions.map((location, position) => comboboxMarkup(position + 1, location?.countryId, initialLabels[position])).join('');
   const countOptions = CANDIDATE_POSITION_COUNTS
     .map((count) => `<option value="${count}"${count === candidateCount ? ' selected' : ''}>${count}</option>`).join('');
-  const comboboxTemplate = `<template id="candidate-location-template">${comboboxMarkup(0, undefined, '', true)}</template>`;
-  const comboboxScript = `<script>(()=>{const LOCS=${locationsJson};const INIT=${initialIds};const LABELS=${initialLabelsJson};const container=document.getElementById('candidate-locations');const count=document.getElementById('candidate-count');const template=document.getElementById('candidate-location-template');function esc(s){return s.replace(/[&<>'"]/g,(c)=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'})[c]??c);}function hl(text,q){if(!q)return esc(text);const i=text.toLowerCase().indexOf(q.toLowerCase());if(i<0)return esc(text);return esc(text.slice(0,i))+'<span class="cb-hl">'+esc(text.slice(i,i+q.length))+'</span>'+esc(text.slice(i+q.length));}function field(idx){const fragment=template.content.cloneNode(true);const label=fragment.querySelector('label');label.firstChild.textContent='候选地区 '+(idx+1);const wrap=fragment.querySelector('.cb');wrap.id='cb'+idx;wrap.querySelector('.cb-input').setAttribute('aria-label','候选地区 '+(idx+1));wrap.querySelector('input[type=hidden]').name='candidate'+(idx+1);return fragment;}function init(idx){const wrap=document.getElementById('cb'+idx);const inp=wrap.querySelector('.cb-input');const clr=wrap.querySelector('.cb-clear');const hid=wrap.querySelector('input[type=hidden]');const list=wrap.querySelector('.cb-list');let selId=INIT[idx];let selName=LABELS[idx]||'';let activeIdx=-1;if(selId!=null){hid.value=selId;inp.value=selName;inp.classList.add('cb-selected');}function render(q){list.innerHTML='';activeIdx=-1;const matched=LOCS.filter(l=>!q||l[1].toLowerCase().includes(q.toLowerCase()));if(!matched.length){list.innerHTML='<li class="cb-empty">无匹配地区</li>';}else{matched.forEach((l)=>{const li=document.createElement('li');li.className='cb-opt';li.setAttribute('role','option');li.dataset.id=l[0];li.dataset.name=l[1];li.innerHTML=hl(l[1],q);li.addEventListener('mousedown',e=>{e.preventDefault();pick(l[0],l[1]);});list.appendChild(li);});}list.classList.add('cb-open');}function pick(id,name){selId=id;selName=name;INIT[idx]=id;LABELS[idx]=name;hid.value=id;inp.value=name;inp.classList.add('cb-selected');list.classList.remove('cb-open');}function clear(){selId=null;selName='';INIT[idx]=null;LABELS[idx]='';hid.value='';inp.value='';inp.classList.remove('cb-selected');list.classList.remove('cb-open');inp.focus();}inp.addEventListener('focus',()=>render(inp.classList.contains('cb-selected')?'':inp.value));inp.addEventListener('input',()=>{if(inp.classList.contains('cb-selected')&&inp.value!==selName){inp.classList.remove('cb-selected');hid.value='';selId=null;INIT[idx]=null;LABELS[idx]='';}render(inp.value);});inp.addEventListener('blur',()=>{setTimeout(()=>{list.classList.remove('cb-open');if(selId!=null&&inp.value!==selName){inp.value=selName;inp.classList.add('cb-selected');}else if(selId==null){inp.value='';inp.classList.remove('cb-selected');}},150);});inp.addEventListener('keydown',e=>{const opts=[...list.querySelectorAll('.cb-opt')];if(e.key==='ArrowDown'){e.preventDefault();activeIdx=Math.min(activeIdx+1,opts.length-1);opts.forEach((o,i)=>o.classList.toggle('cb-active',i===activeIdx));opts[activeIdx]?.scrollIntoView({block:'nearest'});}else if(e.key==='ArrowUp'){e.preventDefault();activeIdx=Math.max(activeIdx-1,0);opts.forEach((o,i)=>o.classList.toggle('cb-active',i===activeIdx));opts[activeIdx]?.scrollIntoView({block:'nearest'});}else if(e.key==='Enter'&&activeIdx>=0&&opts[activeIdx]){e.preventDefault();const o=opts[activeIdx];pick(Number(o.dataset.id),o.dataset.name);}else if(e.key==='Escape'){list.classList.remove('cb-open');inp.blur();}});clr.addEventListener('click',clear);}Array.from(container.children).forEach((_,idx)=>init(idx));count.addEventListener('change',()=>{const next=Number(count.value);while(container.children.length>next)container.lastElementChild.remove();INIT.length=next;LABELS.length=next;while(container.children.length<next){const idx=container.children.length;INIT[idx]=null;LABELS[idx]='';container.append(field(idx));init(idx);}});document.addEventListener('click',e=>{if(!e.target.closest('.cb'))document.querySelectorAll('.cb-list').forEach(l=>l.classList.remove('cb-open'));});})();<\/script>`;
+  const comboboxTemplate = `<template id="candidate-location-template">${comboboxMarkup()}</template>`;
+  const comboboxScript = `<script>
+    (() => {
+      const locations = ${locationsJson};
+      const container = document.getElementById('candidate-locations');
+      const count = document.getElementById('candidate-count');
+      const template = document.getElementById('candidate-location-template');
+      const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+      const rowAnimations = new WeakMap();
+      let drag;
+
+      function highlight(option, name, query) {
+        const index = query ? name.toLowerCase().indexOf(query.toLowerCase()) : -1;
+        if (index < 0) {
+          option.textContent = name;
+          return;
+        }
+        const mark = document.createElement('span');
+        mark.className = 'cb-hl';
+        mark.textContent = name.slice(index, index + query.length);
+        option.append(name.slice(0, index), mark, name.slice(index + query.length));
+      }
+
+      function initialize(row) {
+        const input = row.querySelector('.cb-input');
+        const clear = row.querySelector('.cb-clear');
+        const selected = row.querySelector('input[type=hidden]');
+        const list = row.querySelector('.cb-list');
+        let selectedLabel = input.value;
+        let activeIndex = -1;
+
+        function pick(id, name) {
+          selected.value = id;
+          selectedLabel = name;
+          input.value = name;
+          input.classList.add('cb-selected');
+          list.classList.remove('cb-open');
+        }
+
+        function render(query) {
+          list.replaceChildren();
+          activeIndex = -1;
+          for (const [id, name] of locations) {
+            if (query && !name.toLowerCase().includes(query.toLowerCase())) continue;
+            const option = document.createElement('li');
+            option.className = 'cb-opt';
+            option.setAttribute('role', 'option');
+            option.dataset.id = id;
+            option.dataset.name = name;
+            highlight(option, name, query);
+            option.addEventListener('mousedown', (event) => {
+              event.preventDefault();
+              pick(id, name);
+            });
+            list.append(option);
+          }
+          if (!list.children.length) {
+            const empty = document.createElement('li');
+            empty.className = 'cb-empty';
+            empty.textContent = '无匹配地区';
+            list.append(empty);
+          }
+          list.classList.add('cb-open');
+        }
+
+        input.addEventListener('focus', () => render(selected.value ? '' : input.value));
+        input.addEventListener('input', () => {
+          if (input.value !== selectedLabel) {
+            selected.value = '';
+            selectedLabel = '';
+            input.classList.remove('cb-selected');
+          }
+          render(input.value);
+        });
+        input.addEventListener('blur', () => {
+          list.classList.remove('cb-open');
+          input.value = selectedLabel;
+        });
+        input.addEventListener('keydown', (event) => {
+          const options = Array.from(list.querySelectorAll('.cb-opt'));
+          if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+            event.preventDefault();
+            const step = event.key === 'ArrowDown' ? 1 : -1;
+            activeIndex = Math.max(0, Math.min(activeIndex + step, options.length - 1));
+            options.forEach((option, index) => option.classList.toggle('cb-active', index === activeIndex));
+            options[activeIndex]?.scrollIntoView({ block: 'nearest' });
+          } else if (event.key === 'Enter' && options[activeIndex]) {
+            event.preventDefault();
+            const option = options[activeIndex];
+            pick(option.dataset.id, option.dataset.name);
+          } else if (event.key === 'Escape') {
+            input.blur();
+          }
+        });
+        clear.addEventListener('click', () => {
+          selected.value = '';
+          selectedLabel = '';
+          input.value = '';
+          input.classList.remove('cb-selected');
+          input.focus();
+        });
+      }
+
+      function renumber() {
+        Array.from(container.children).forEach((row, index) => {
+          const position = index + 1;
+          const label = '候选地区 ' + position;
+          row.querySelector('.candidate-label').textContent = label;
+          row.querySelector('.candidate-handle').setAttribute('aria-label', '调整' + label + '的顺序');
+          row.querySelector('.cb-input').setAttribute('aria-label', label);
+          row.querySelector('input[type=hidden]').name = 'candidate' + position;
+        });
+      }
+
+      function translateY(offset) {
+        return 'translateY(' + offset + 'px)';
+      }
+
+      function slideToPosition(row, offset) {
+        if (reducedMotion.matches || Math.abs(offset) < 1) return;
+        const animation = row.animate([
+          { transform: translateY(offset) },
+          { transform: 'none' },
+        ], { duration: 180, easing: 'cubic-bezier(.2,.7,.3,1)' });
+        rowAnimations.set(row, animation);
+      }
+
+      function move(row, target) {
+        const rows = Array.from(container.children);
+        // 从仍在动画中的实际位置开始，让连续跨行时的位移保持连贯。
+        const movingRows = rows.filter((item) => item !== drag?.row);
+        const tops = movingRows.map((item) => item.getBoundingClientRect().top);
+        movingRows.forEach((item) => rowAnimations.get(item)?.cancel());
+        container.insertBefore(row, rows.indexOf(row) < rows.indexOf(target) ? target.nextSibling : target);
+        renumber();
+        movingRows.forEach((item, index) => slideToPosition(item, tops[index] - item.getBoundingClientRect().top));
+      }
+
+      Array.from(container.children).forEach(initialize);
+      count.addEventListener('change', () => {
+        const limit = Number(count.value);
+        while (container.children.length > limit) container.lastElementChild.remove();
+        while (container.children.length < limit) {
+          const row = template.content.firstElementChild.cloneNode(true);
+          initialize(row);
+          container.append(row);
+        }
+        renumber();
+      });
+
+      container.addEventListener('pointerdown', (event) => {
+        const handle = event.target.closest('.candidate-handle');
+        if (!handle || event.button !== 0 || drag) return;
+        const row = handle.closest('.candidate-row');
+        drag = {
+          row,
+          pointerId: event.pointerId,
+          startY: event.clientY,
+          grabY: event.clientY - row.getBoundingClientRect().top,
+          offset: 0,
+          active: false,
+        };
+        container.setPointerCapture(event.pointerId);
+      });
+      container.addEventListener('pointermove', (event) => {
+        if (drag?.pointerId !== event.pointerId) return;
+        const row = drag.row;
+        if (!drag.active) {
+          if (Math.abs(event.clientY - drag.startY) < 4) return;
+          drag.active = true;
+          rowAnimations.get(row)?.cancel();
+          row.classList.add('is-dragging');
+        }
+        const top = event.clientY - drag.grabY - container.getBoundingClientRect().top;
+        const center = top + row.offsetHeight / 2;
+        const rows = Array.from(container.children);
+        const index = rows.indexOf(row);
+        // 用布局位置判断是否跨过相邻位置的中线，避免动画本身反复触发排序。
+        const target = rows.find((item, i) => i < index && center <= item.offsetTop + item.offsetHeight / 2)
+          ?? rows.findLast((item, i) => i > index && center >= item.offsetTop + item.offsetHeight / 2);
+        if (target) move(row, target);
+        drag.offset = top - row.offsetTop;
+        row.style.transform = translateY(drag.offset);
+      });
+      container.addEventListener('lostpointercapture', (event) => {
+        if (drag?.pointerId !== event.pointerId) return;
+        const { row, offset } = drag;
+        drag = undefined;
+        row.classList.remove('is-dragging');
+        row.style.transform = '';
+        slideToPosition(row, offset);
+      });
+      container.addEventListener('keydown', (event) => {
+        const handle = event.target.closest('.candidate-handle');
+        if (!handle || drag || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')) return;
+        event.preventDefault();
+        const row = handle.closest('.candidate-row');
+        const target = event.key === 'ArrowUp' ? row.previousElementSibling : row.nextElementSibling;
+        if (!target) return;
+        move(row, target);
+        handle.focus();
+      });
+      document.addEventListener('click', (event) => {
+        if (!event.target.closest('.cb')) {
+          container.querySelectorAll('.cb-open').forEach((list) => list.classList.remove('cb-open'));
+        }
+      });
+    })();
+  </script>`;
   const errorMarkup = error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : '';
   const savedBadge = saved
     ? `<span id="save-toast" role="status" aria-live="polite" style="margin-left:.75rem;color:#166534;font-size:.875rem">✓ 已保存</span><script>(()=>{setTimeout(()=>{const t=document.getElementById('save-toast');if(t)t.remove();history.replaceState(null,'',location.pathname);},3000);})();<\/script>`

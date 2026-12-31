@@ -162,6 +162,9 @@ export class Database {
         max_price_per_number NUMERIC NOT NULL CHECK (max_price_per_number >= 0)
       );
 
+      ALTER TABLE app_settings
+        ADD COLUMN IF NOT EXISTS candidate_revision BIGINT NOT NULL DEFAULT 1;
+
       INSERT INTO app_settings (singleton, max_price_per_number)
       VALUES (true, 0.11)
       ON CONFLICT (singleton) DO NOTHING;
@@ -349,7 +352,7 @@ export class Database {
 
       CREATE TABLE IF NOT EXISTS authorization_candidate_countries (
         authorization_id UUID NOT NULL REFERENCES activation_authorizations(id) ON DELETE RESTRICT,
-        position SMALLINT NOT NULL CHECK (position BETWEEN 1 AND 3),
+        position INTEGER NOT NULL,
         country_id INTEGER NOT NULL CHECK (country_id >= 0),
         country_name TEXT NOT NULL,
         used_at TIMESTAMPTZ,
@@ -367,9 +370,18 @@ export class Database {
         DROP CONSTRAINT IF EXISTS authorization_candidate_countri_authorization_id_country_id_key;
       ALTER TABLE authorization_candidate_countries
         DROP CONSTRAINT IF EXISTS authorization_candidate_countries_position_check;
+      -- 旧位置编号仍供历史外键引用。新尝试按授权递增编号，并单独保存当时的配置位置。
+      ALTER TABLE IF EXISTS supplier_activations
+        DROP CONSTRAINT IF EXISTS supplier_activations_candidate_position_fkey;
+      ALTER TABLE IF EXISTS number_acquisition_requests
+        DROP CONSTRAINT IF EXISTS number_acquisition_requests_candidate_position_fkey;
+      ALTER TABLE authorization_candidate_countries
+        ALTER COLUMN position TYPE INTEGER,
+        ADD COLUMN IF NOT EXISTS candidate_revision BIGINT,
+        ADD COLUMN IF NOT EXISTS configured_position SMALLINT CHECK (configured_position BETWEEN 1 AND 10);
       ALTER TABLE authorization_candidate_countries
         ADD CONSTRAINT authorization_candidate_countries_position_check
-        CHECK (position BETWEEN 1 AND 10);
+        CHECK (position > 0);
 
       CREATE UNIQUE INDEX IF NOT EXISTS authorization_candidate_countries_position_country_idx
         ON authorization_candidate_countries (authorization_id, position, country_id);
@@ -377,7 +389,7 @@ export class Database {
       CREATE TABLE IF NOT EXISTS supplier_activations (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
         authorization_id UUID NOT NULL REFERENCES activation_authorizations(id) ON DELETE RESTRICT,
-        candidate_position SMALLINT NOT NULL CHECK (candidate_position BETWEEN 1 AND 3),
+        candidate_position INTEGER NOT NULL,
         country_id INTEGER NOT NULL,
         provider_activation_id TEXT NOT NULL UNIQUE,
         status TEXT NOT NULL CHECK (status IN ('acquisition_confirming', 'waiting_sms', 'cancellation_confirming', 'cancelled', 'manual_reconciliation', 'sms_delivered', 'completion_confirming', 'completed', 'timed_out')),
@@ -395,7 +407,7 @@ export class Database {
       );
 
       ALTER TABLE supplier_activations
-        ADD COLUMN IF NOT EXISTS candidate_position SMALLINT;
+        ADD COLUMN IF NOT EXISTS candidate_position INTEGER;
       UPDATE supplier_activations activation
         SET candidate_position = candidate.position
         FROM authorization_candidate_countries candidate
@@ -404,8 +416,9 @@ export class Database {
           AND candidate.country_id = activation.country_id;
       ALTER TABLE supplier_activations ALTER COLUMN candidate_position SET NOT NULL;
       ALTER TABLE supplier_activations DROP CONSTRAINT IF EXISTS supplier_activations_candidate_position_check;
+      ALTER TABLE supplier_activations ALTER COLUMN candidate_position TYPE INTEGER;
       ALTER TABLE supplier_activations ADD CONSTRAINT supplier_activations_candidate_position_check
-        CHECK (candidate_position BETWEEN 1 AND 10);
+        CHECK (candidate_position > 0);
       ALTER TABLE supplier_activations DROP CONSTRAINT IF EXISTS supplier_activations_candidate_position_fkey;
       ALTER TABLE supplier_activations ADD CONSTRAINT supplier_activations_candidate_position_fkey
         FOREIGN KEY (authorization_id, candidate_position, country_id)
@@ -460,24 +473,6 @@ export class Database {
       UPDATE supplier_activations
         SET status = 'manual_reconciliation'
         WHERE status = 'timed_out' AND timeout_final_status_confirmed_at IS NULL;
-
-      -- 旧运行时版本可能在三个候选位置都消耗且最后激活已超时后留下 in_progress 中间态；
-      -- 收缩模型下收敛为已结束并记录额度用尽原因，token 保留至领取期限由过期任务统一清除。
-      UPDATE activation_authorizations auth
-        SET status = 'ended',
-            ended_reason = COALESCE(ended_reason, 'quota_exhausted'),
-            ended_at = COALESCE(ended_at, now()),
-            last_activity_at = now()
-        WHERE auth.status = 'in_progress'
-          AND NOT EXISTS (
-            SELECT 1 FROM authorization_candidate_countries candidate
-            WHERE candidate.authorization_id = auth.id AND candidate.used_at IS NULL
-          )
-          AND (
-            SELECT activation.status FROM supplier_activations activation
-            WHERE activation.authorization_id = auth.id
-            ORDER BY activation.acquired_at DESC LIMIT 1
-          ) = 'timed_out';
 
       DROP INDEX IF EXISTS supplier_activations_current_idx;
       CREATE UNIQUE INDEX supplier_activations_current_idx
@@ -567,7 +562,7 @@ export class Database {
       CREATE TABLE IF NOT EXISTS number_acquisition_requests (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
         authorization_id UUID NOT NULL REFERENCES activation_authorizations(id) ON DELETE RESTRICT,
-        candidate_position SMALLINT NOT NULL CHECK (candidate_position BETWEEN 1 AND 3),
+        candidate_position INTEGER NOT NULL,
         country_id INTEGER NOT NULL,
         requested_price NUMERIC NOT NULL CHECK (requested_price >= 0),
         status TEXT NOT NULL CHECK (status IN ('requesting', 'reconciling', 'manual', 'resolved', 'confirmed_absent', 'failed')),
@@ -580,7 +575,7 @@ export class Database {
       );
 
       ALTER TABLE number_acquisition_requests
-        ADD COLUMN IF NOT EXISTS candidate_position SMALLINT;
+        ADD COLUMN IF NOT EXISTS candidate_position INTEGER;
       UPDATE number_acquisition_requests request
         SET candidate_position = candidate.position
         FROM authorization_candidate_countries candidate
@@ -589,8 +584,9 @@ export class Database {
           AND candidate.country_id = request.country_id;
       ALTER TABLE number_acquisition_requests ALTER COLUMN candidate_position SET NOT NULL;
       ALTER TABLE number_acquisition_requests DROP CONSTRAINT IF EXISTS number_acquisition_requests_candidate_position_check;
+      ALTER TABLE number_acquisition_requests ALTER COLUMN candidate_position TYPE INTEGER;
       ALTER TABLE number_acquisition_requests ADD CONSTRAINT number_acquisition_requests_candidate_position_check
-        CHECK (candidate_position BETWEEN 1 AND 10);
+        CHECK (candidate_position > 0);
 
       ALTER TABLE number_acquisition_requests DROP CONSTRAINT IF EXISTS number_acquisition_requests_candidate_position_fkey;
       ALTER TABLE number_acquisition_requests ADD CONSTRAINT number_acquisition_requests_candidate_position_fkey
@@ -693,6 +689,11 @@ export class Database {
     }
     await this.transaction(async (client) => {
       await client.query('LOCK TABLE default_candidate_countries IN EXCLUSIVE MODE');
+      const current = await client.query<{ country_id: number }>(
+        'SELECT country_id FROM default_candidate_countries ORDER BY position',
+      );
+      const orderChanged = current.rows.length !== locations.length
+        || locations.some((location, index) => location.countryId !== current.rows[index]?.country_id);
       await client.query('DELETE FROM default_candidate_countries');
       for (const [index, location] of locations.entries()) {
         await client.query(
@@ -701,8 +702,10 @@ export class Database {
         );
       }
       const updated = await client.query(
-        'UPDATE app_settings SET max_price_per_number = $1 WHERE singleton = true',
-        [maxPricePerNumber],
+        `UPDATE app_settings
+         SET max_price_per_number = $1, candidate_revision = candidate_revision + $2::integer
+         WHERE singleton = true`,
+        [maxPricePerNumber, orderChanged ? 1 : 0],
       );
       if (updated.rowCount !== 1) {
         throw new Error('每号最高价配置行缺失，无法保存');

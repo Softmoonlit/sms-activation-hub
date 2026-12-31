@@ -51,7 +51,7 @@ const heroSms: HeroSms = {
   finishActivation: async () => undefined,
 };
 
-test('三个独立浏览器通过同一授权链接完成领取、换号和结束使用确认', async ({ browser }) => {
+test('三个独立浏览器通过同一授权链接完成领取，并在末位后回到首位', async ({ browser }) => {
   acquisitionCount = 0;
   cancelCount = 0;
   let now = new Date('2026-08-01T00:00:00.000Z');
@@ -96,7 +96,7 @@ test('三个独立浏览器通过同一授权链接完成领取、换号和结�
     await claimingPage.getByRole('button', { name: '获取号码' }).click();
     await expect(claimingPage.getByText('415 555 0123', { exact: true })).toBeVisible();
     await expect(claimingPage.getByText('(+1)', { exact: true })).toBeVisible();
-    await expect(claimingPage.getByText('剩余号码获取额度：2 · 实际能否获取取决于供应商库存')).toBeVisible();
+    await expect(claimingPage.getByText(/剩余号码获取额度/)).toHaveCount(0);
     await expect(claimingPage.getByText(/^02:00 后可换号$/)).toBeVisible();
     await expect(claimingPage.getByRole('button', { name: '更换号码' })).toBeDisabled();
     await claimingContext.close();
@@ -115,7 +115,7 @@ test('三个独立浏览器通过同一授权链接完成领取、换号和结�
     // 取号后尚未点击获取验证码：显示使用说明与按钮，等待动画不出现
     await expect(page.getByRole('button', { name: '点击获取验证码' })).toBeVisible();
     await expect(page.getByText('正在监听短信验证码...')).toHaveCount(0);
-    await expect(page.getByText('剩余号码获取额度：2 · 实际能否获取取决于供应商库存')).toBeVisible();
+    await expect(page.getByText(/剩余号码获取额度/)).toHaveCount(0);
     await expect(page.getByText(/^02:00 后可换号$/)).toBeVisible();
     await expect(page.getByRole('button', { name: '更换号码' })).toBeDisabled();
 
@@ -123,7 +123,7 @@ test('三个独立浏览器通过同一授权链接完成领取、换号和结�
     const currentNumBox = await page.locator('.section-current-number').boundingBox();
     const guideBox = await page.getByText('💡 使用说明', { exact: true }).boundingBox();
     const resultBox = await page.locator('.section-verification-result').boundingBox();
-    const actionBox = await page.getByText('剩余号码获取额度：2 · 实际能否获取取决于供应商库存', { exact: true }).boundingBox();
+    const actionBox = await page.locator('.section-action').boundingBox();
     assert.ok(currentNumBox && guideBox && resultBox && actionBox);
     assert.ok(currentNumBox.y < guideBox.y);
     assert.ok(guideBox.y < resultBox.y);
@@ -146,7 +146,7 @@ test('三个独立浏览器通过同一授权链接完成领取、换号和结�
     await page.getByRole('button', { name: '确认更换号码' }).click();
     await expect(page.getByText('20 7946 0123', { exact: true })).toBeVisible();
     await expect(page.getByText('(+44)', { exact: true })).toBeVisible();
-    await expect(page.getByText('剩余号码获取额度：1 · 实际能否获取取决于供应商库存')).toBeVisible();
+    await expect(page.getByText(/剩余号码获取额度/)).toHaveCount(0);
     // 后继号码的等待起点独立：新号码上点击获取验证码按钮重新出现，点按钮后原地切换为等待动画
     await expect(page.getByText('把号码填入验证界面，并点继续，然后点击下方按钮获取验证码')).toBeVisible();
     await expect(page.getByRole('button', { name: '点击获取验证码' })).toBeVisible();
@@ -172,26 +172,18 @@ test('三个独立浏览器通过同一授权链接完成领取、换号和结�
     now = new Date('2026-08-01T00:06:00.000Z');
     await page.clock.setFixedTime(now);
     await page.reload();
-    await expect(page.getByText('仍长时间未收到验证码，可点击结束使用并联系管理员')).toBeVisible();
-    await expect(page.getByRole('button', { name: '结束使用' })).toBeEnabled();
-    await page.getByRole('button', { name: '结束使用' }).click();
-    await expect(page.getByRole('heading', { name: '结束使用此号码' })).toBeVisible();
-    await expect(page.getByText('结束后当前号码将不能继续使用')).toBeVisible();
-    await page.getByRole('button', { name: '继续等待' }).click();
-    await expect(page.getByRole('button', { name: '结束使用' })).toBeVisible();
-    await page.getByRole('button', { name: '结束使用' }).click();
-    await page.getByRole('button', { name: '确认结束' }).click();
-    await expect(page.getByText('可用号码次数已用尽，请联系发送者')).toBeVisible();
-    await expect(page.locator('.number')).toHaveCount(0);
-    await expect(page.getByText('美国')).toHaveCount(0);
-    assert.equal(acquisitionCount, 3);
+    await expect(page.getByRole('button', { name: '更换号码' })).toBeEnabled();
+    await page.getByRole('button', { name: '更换号码' }).click();
+    await page.getByRole('button', { name: '确认更换号码' }).click();
+    await expect(page.getByText('415 555 0123', { exact: true })).toBeVisible();
+    await expect(page.getByText(/剩余号码获取额度|可用号码次数已用尽/)).toHaveCount(0);
+    assert.equal(acquisitionCount, 4);
     assert.equal(cancelCount, 3);
 
     const otherContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
     const otherPage = await otherContext.newPage();
     await otherPage.goto(`${origin}/a/${token}`);
-    await expect(otherPage.getByText('可用号码次数已用尽，请联系发送者')).toBeVisible();
-    await expect(otherPage.getByText('此链接不可用，请联系发送者')).toHaveCount(0);
+    await expect(otherPage.getByText('415 555 0123', { exact: true })).toBeVisible();
     await otherContext.close();
     await continuingContext.close();
   } finally {

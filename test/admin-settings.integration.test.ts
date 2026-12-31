@@ -256,8 +256,8 @@ if (!databaseUrl) {
       assert.match(settings.body, /中国/);
       assert.match(settings.body, /中国，默认价 0\.1234，预算内可取 0/);
       assert.match(settings.body, /美国，默认价 0\.18，预算内可取 2/);
-      const locationsScriptStart = settings.body.indexOf('const LOCS=');
-      const locationsScriptEnd = settings.body.indexOf(';const INIT=', locationsScriptStart);
+      const locationsScriptStart = settings.body.indexOf('const locations = ');
+      const locationsScriptEnd = settings.body.indexOf(';\n      const container', locationsScriptStart);
       assert.ok(locationsScriptStart >= 0 && locationsScriptEnd > locationsScriptStart, '设置页应包含地区数据脚本');
       const locationsScript = settings.body.slice(locationsScriptStart, locationsScriptEnd);
       const francePos = locationsScript.indexOf('法国');

@@ -260,7 +260,7 @@ if (!databaseUrl) {
     }
   });
 
-  test('完整旧三位置配置、已领取授权和号码历史升级后保持不变', async () => {
+  test('旧候选位置迁移为可循环取号后保留配置、已领取授权和号码历史', async () => {
     const schemaName = `candidate_position_history_${randomUUID().replaceAll('-', '')}`;
     const adminDatabase = new Database(databaseUrl);
     await adminDatabase.pool.query(`CREATE SCHEMA ${schemaName}`);
@@ -316,15 +316,29 @@ if (!databaseUrl) {
         ALTER TABLE default_candidate_countries
           DROP CONSTRAINT default_candidate_countries_position_check,
           ADD CONSTRAINT default_candidate_countries_position_check CHECK (position BETWEEN 1 AND 3);
+        ALTER TABLE supplier_activations DROP CONSTRAINT supplier_activations_candidate_position_fkey;
+        ALTER TABLE number_acquisition_requests DROP CONSTRAINT number_acquisition_requests_candidate_position_fkey;
+        ALTER TABLE app_settings DROP COLUMN candidate_revision;
         ALTER TABLE authorization_candidate_countries
           DROP CONSTRAINT authorization_candidate_countries_position_check,
+          DROP COLUMN candidate_revision,
+          DROP COLUMN configured_position,
+          ALTER COLUMN position TYPE SMALLINT,
           ADD CONSTRAINT authorization_candidate_countries_position_check CHECK (position BETWEEN 1 AND 3);
         ALTER TABLE supplier_activations
           DROP CONSTRAINT supplier_activations_candidate_position_check,
-          ADD CONSTRAINT supplier_activations_candidate_position_check CHECK (candidate_position BETWEEN 1 AND 3);
+          ALTER COLUMN candidate_position TYPE SMALLINT,
+          ADD CONSTRAINT supplier_activations_candidate_position_check CHECK (candidate_position BETWEEN 1 AND 3),
+          ADD CONSTRAINT supplier_activations_candidate_position_fkey
+            FOREIGN KEY (authorization_id, candidate_position, country_id)
+            REFERENCES authorization_candidate_countries (authorization_id, position, country_id) ON DELETE RESTRICT;
         ALTER TABLE number_acquisition_requests
           DROP CONSTRAINT number_acquisition_requests_candidate_position_check,
-          ADD CONSTRAINT number_acquisition_requests_candidate_position_check CHECK (candidate_position BETWEEN 1 AND 3);
+          ALTER COLUMN candidate_position TYPE SMALLINT,
+          ADD CONSTRAINT number_acquisition_requests_candidate_position_check CHECK (candidate_position BETWEEN 1 AND 3),
+          ADD CONSTRAINT number_acquisition_requests_candidate_position_fkey
+            FOREIGN KEY (authorization_id, candidate_position, country_id)
+            REFERENCES authorization_candidate_countries (authorization_id, position, country_id) ON DELETE RESTRICT;
       `);
 
       await database.initialize();

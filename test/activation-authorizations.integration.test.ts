@@ -379,7 +379,7 @@ if (!databaseUrl) {
       assert.equal(claim.statusCode, 503);
       assert.match(claim.body, /暂时无法获取号码，请联系发送者/);
       assert.match(claim.body, /获取号码后，请在 24 小时内使用/);
-      assert.match(claim.body, /剩余号码获取额度：3 · 实际能否获取取决于供应商库存/);
+      assert.doesNotMatch(claim.body, /剩余号码获取额度/);
       assert.doesNotMatch(claim.body, /链接剩余时间/);
       assert.doesNotMatch(claim.body, /授权/);
       assert.equal(claim.cookies.find((cookie) => cookie.name === 'recipient_session'), undefined);
@@ -404,11 +404,7 @@ if (!databaseUrl) {
          ORDER BY position`,
         [token.slice(-3)],
       );
-      assert.deepEqual(candidates.rows, [
-        { position: 1, country_id: 1, country_name: '美国', used_at: null },
-        { position: 2, country_id: 2, country_name: '英国', used_at: null },
-        { position: 3, country_id: 1, country_name: '美国', used_at: null },
-      ]);
+      assert.deepEqual(candidates.rows, []);
 
       await database.saveCandidateSettings([
         { countryId: 3, countryName: '法国' },
@@ -430,11 +426,7 @@ if (!databaseUrl) {
          WHERE authorization_id = (SELECT id FROM activation_authorizations WHERE token_suffix = $1) ORDER BY position`,
         [token.slice(-3)],
       );
-      assert.deepEqual(retained.rows, [
-        { country_id: 1, country_name: '美国' },
-        { country_id: 2, country_name: '英国' },
-        { country_id: 1, country_name: '美国' },
-      ]);
+      assert.deepEqual(retained.rows, []);
 
       now = new Date('2026-08-02T00:00:00.000Z');
       const expired = await app.inject({ method: 'GET', url: `/a/${token}` });
@@ -450,58 +442,80 @@ if (!databaseUrl) {
     }
   });
 
-  test('后台配置变更只影响尚未领取授权，领取时复制完整动态额度', async () => {
+  test('后台保存后待领取、已领取和进行中授权都使用新顺序，已发出的取号保留原地区', async () => {
+    let now = new Date('2026-08-01T00:00:00.000Z');
+    const attempts: Array<{ countryId: number; maxPrice?: number }> = [];
+    let outOfStock = false;
+    let holdAcquisition = false;
+    let markRequested!: () => void;
+    let releaseRequest!: () => void;
+    const requested = new Promise<void>((resolve) => { markRequested = resolve; });
+    const released = new Promise<void>((resolve) => { releaseRequest = resolve; });
     const heroSms = scriptedHeroSms({
-      offers: async (): Promise<HeroSmsOffer[]> => [
-        { serviceCode: 'openai', countryId: 1, defaultPrice: 0.08, totalStock: 0, map: { '0.08': 0 } },
-        { serviceCode: 'openai', countryId: 2, defaultPrice: 0.09, totalStock: 0, map: { '0.09': 0 } },
-        { serviceCode: 'openai', countryId: 3, defaultPrice: 0.10, totalStock: 0, map: { '0.10': 0 } },
-      ],
-      getNumber: async () => { throw new Error('零库存不应请求号码'); },
+      getNumber: async (_service, countryId, maxPrice) => {
+        attempts.push({ countryId, ...(maxPrice === undefined ? {} : { maxPrice }) });
+        if (outOfStock) throw new HeroSmsResponseError('no-numbers');
+        if (holdAcquisition) {
+          markRequested();
+          await released;
+        }
+        return {
+          activationId: randomUUID(), phoneNumber: '+14155550123', activationCost: 0.08,
+          currency: 'USD', activationTime: now,
+        };
+      },
     });
-    const { app, database } = await openApplication(heroSms, () => new Date('2026-08-01T00:00:00.000Z'));
+    const { app, database } = await openApplication(heroSms, () => now);
     try {
       const session = await login(app);
-      const created = await createBatch(app, session, '2');
-      const tokens = [...created.body.matchAll(/https:\/\/test\.example\/a\/([A-Za-z0-9_-]{43})/g)].map((match) => match[1]!);
-      assert.equal(tokens.length, 2);
-
-      const saveEight = await post(app, session, `/${config.adminPath}/settings`, {
-        candidateCount: '8',
-        maxPricePerNumber: '0.11',
-        ...Object.fromEntries(Array.from({ length: 8 }, (_, index) => [`candidate${index + 1}`, String(index % 3 + 1)])),
+      const created = await createBatch(app, session, '4');
+      const tokens = [...created.body.matchAll(/\/a\/([A-Za-z0-9_-]{43})/g)].map((match) => match[1]!);
+      assert.equal(tokens.length, 4);
+      const [active, claimed, unclaimed, takingNumber] = tokens;
+      const acquire = (token: string | undefined) => app.inject({ method: 'POST', url: `/a/${token}/numbers` });
+      const replace = (token: string | undefined) => app.inject({
+        method: 'POST', url: `/a/${token}/replacement/confirm`,
+        headers: { 'content-type': 'application/x-www-form-urlencoded' }, payload: 'replacement=confirm',
       });
-      assert.equal(saveEight.statusCode, 303);
-      const firstClaim = await app.inject({ method: 'POST', url: `/a/${tokens[0]}/numbers` });
-      assert.equal(firstClaim.statusCode, 409);
-      assert.match(firstClaim.body, /剩余号码获取额度：8/);
-
-      const saveTen = await post(app, session, `/${config.adminPath}/settings`, {
-        candidateCount: '10',
-        maxPricePerNumber: '0.11',
-        ...Object.fromEntries(Array.from({ length: 10 }, (_, index) => [`candidate${index + 1}`, String((index + 1) % 3 + 1)])),
+      const view = (token: string | undefined) => app.inject({ method: 'GET', url: `/a/${token}` });
+      const save = (price: string) => post(app, session, `/${config.adminPath}/settings`, {
+        candidateCount: '3', candidate1: '3', candidate2: '1', candidate3: '2', maxPricePerNumber: price,
       });
-      assert.equal(saveTen.statusCode, 303);
-      const secondClaim = await app.inject({ method: 'POST', url: `/a/${tokens[1]}/numbers` });
-      assert.equal(secondClaim.statusCode, 409);
-      assert.match(secondClaim.body, /剩余号码获取额度：10/);
 
-      const copied = await database.pool.query<{ token_suffix: string; positions: number[]; country_ids: number[] }>(
-        `SELECT auth.token_suffix,
-                array_agg(candidate.position ORDER BY candidate.position)::int[] AS positions,
-                array_agg(candidate.country_id ORDER BY candidate.position)::int[] AS country_ids
-         FROM activation_authorizations auth
-         JOIN authorization_candidate_countries candidate ON candidate.authorization_id = auth.id
-         WHERE auth.token_suffix = ANY($1::text[])
-         GROUP BY auth.token_suffix`,
-        [tokens.map((token) => token.slice(-3))],
-      );
-      const copiedBySuffix = new Map(copied.rows.map((row) => [row.token_suffix, row]));
-      assert.deepEqual(copiedBySuffix.get(tokens[0]!.slice(-3))?.positions, [1, 2, 3, 4, 5, 6, 7, 8]);
-      assert.deepEqual(copiedBySuffix.get(tokens[0]!.slice(-3))?.country_ids, [1, 2, 3, 1, 2, 3, 1, 2]);
-      assert.deepEqual(copiedBySuffix.get(tokens[1]!.slice(-3))?.positions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-      assert.deepEqual(copiedBySuffix.get(tokens[1]!.slice(-3))?.country_ids, [2, 3, 1, 2, 3, 1, 2, 3, 1, 2]);
+      assert.equal((await acquire(active)).statusCode, 303);
+      outOfStock = true;
+      const empty = await acquire(claimed);
+      assert.equal(empty.statusCode, 409);
+      assert.match(empty.body, /当前暂无可用号码，请稍后重试/);
+      assert.doesNotMatch(empty.body, /剩余号码获取额度/);
+      assert.deepEqual(attempts.map((attempt) => attempt.countryId), [1, 1, 2, 3]);
+      assert.equal((await acquire(claimed)).statusCode, 409);
+      assert.deepEqual(attempts.slice(4).map((attempt) => attempt.countryId), [1, 2, 3]);
+
+      outOfStock = false;
+      holdAcquisition = true;
+      const inFlight = acquire(takingNumber);
+      await requested;
+      assert.equal((await save('0.11')).statusCode, 303);
+      holdAcquisition = false;
+      releaseRequest();
+      assert.equal((await inFlight).statusCode, 303);
+      assert.match((await view(takingNumber)).body, /美国/);
+      assert.match((await view(active)).body, /美国/);
+
+      now = new Date(now.getTime() + 120_000);
+      assert.equal((await replace(active)).statusCode, 303);
+      assert.equal((await acquire(claimed)).statusCode, 303);
+      assert.equal((await acquire(unclaimed)).statusCode, 303);
+      assert.equal((await replace(takingNumber)).statusCode, 303);
+      assert.deepEqual(attempts.slice(7).map((attempt) => attempt.countryId), [1, 3, 3, 3, 3]);
+
+      assert.equal((await save('0.20')).statusCode, 303);
+      now = new Date(now.getTime() + 120_000);
+      assert.equal((await replace(active)).statusCode, 303);
+      assert.deepEqual(attempts.at(-1), { countryId: 1, maxPrice: 0.20 });
     } finally {
+      releaseRequest();
       await cleanupBatchAuthorizations(database);
       await app.close();
     }
@@ -573,8 +587,6 @@ if (!databaseUrl) {
       );
       assert.deepEqual(afterRepair.rows, [
         { status: 'in_progress', country_name: '美国' },
-        { status: 'in_progress', country_name: '英国' },
-        { status: 'in_progress', country_name: '法国' },
       ]);
     } finally {
       await cleanupBatchAuthorizations(database);
@@ -628,7 +640,7 @@ if (!databaseUrl) {
         'SELECT count(*)::text AS count FROM authorization_candidate_countries WHERE authorization_id = (SELECT id FROM activation_authorizations WHERE token_suffix = $1)',
         [token.slice(-3)],
       );
-      assert.equal(candidates.rows[0]?.count, '3');
+      assert.equal(candidates.rows[0]?.count, '1');
       const activations = await database.pool.query<{ count: string }>(
         'SELECT count(*)::text AS count FROM supplier_activations WHERE authorization_id = (SELECT id FROM activation_authorizations WHERE token_suffix = $1)',
         [token.slice(-3)],
@@ -713,7 +725,7 @@ if (!databaseUrl) {
 
       const page = await app.inject({ method: 'GET', url: `/a/${token}` });
       assert.match(page.body, /20 7946 0123/);
-      assert.match(page.body, /剩余号码获取额度：1 · 实际能否获取取决于供应商库存/);
+      assert.doesNotMatch(page.body, /剩余号码获取额度/);
 
       const activations = await database.pool.query<{ provider_activation_id: string; status: string }>(
         `SELECT provider_activation_id, status FROM supplier_activations
@@ -731,7 +743,7 @@ if (!databaseUrl) {
          WHERE authorization_id = (SELECT id FROM activation_authorizations WHERE token_suffix = $1)`,
         [token.slice(-3)],
       );
-      assert.deepEqual(candidates.rows[0], { used: '2', total: '3' }, '并发换号恰好消耗两个候选位置');
+      assert.deepEqual(candidates.rows[0], { used: '2', total: '2' }, '并发换号仅记录两次成功取号');
       const activeCount = await database.pool.query<{ count: string }>(
         `SELECT count(*)::text AS count FROM supplier_activations
          WHERE authorization_id = (SELECT id FROM activation_authorizations WHERE token_suffix = $1)
@@ -829,6 +841,7 @@ if (!databaseUrl) {
       assert.match(String(firstGet.headers['x-robots-tag']), /noindex/);
 
       const home = await app.inject({ method: 'GET', url: `/${config.adminPath}`, headers: { cookie: session.cookie } });
+      assert.equal(home.headers['referrer-policy'], 'strict-origin-when-cross-origin');
       assert.doesNotMatch(home.body, new RegExp(token));
       assert.match(home.body, /待领取/);
     } finally { await app.close(); }
@@ -890,8 +903,8 @@ if (!databaseUrl) {
 
       assert.deepEqual(acquiredCountries, [1, 1, 1]);
       const recipientPage = await app.inject({ method: 'GET', url: `/a/${token}` });
-      assert.match(recipientPage.body, /剩余号码获取额度：0/);
-      assert.doesNotMatch(recipientPage.body, /更换号码/);
+      assert.doesNotMatch(recipientPage.body, /剩余号码获取额度/);
+      assert.match(recipientPage.body, /更换号码/);
 
       const home = await app.inject({ method: 'GET', url: `/${config.adminPath}`, headers: { cookie: session.cookie } });
       const authorizationId = authorizationIdFromHome(home.body, token);
@@ -972,7 +985,7 @@ if (!databaseUrl) {
       assert.match(numberPage.body, /英国 <span class="calling-code">\(\+44\)<\/span>/);
       assert.match(numberPage.body, /20 7946 0123/);
       assert.match(numberPage.body, /data-copy-value="2079460123"/);
-      assert.match(numberPage.body, /号码有效至|可换号时间|剩余号码获取额度：2 · 实际能否获取取决于供应商库存/);
+      assert.match(numberPage.body, /号码有效至|后可换号/);
       assert.doesNotMatch(numberPage.body, /获取号码后，请在 24 小时内使用|链接剩余时间/);
       assert.doesNotMatch(numberPage.body, new RegExp(`${activationId}|HeroSMS|价格`));
 
@@ -989,7 +1002,7 @@ if (!databaseUrl) {
          ORDER BY candidate.position`,
         [activationId],
       );
-      assert.deepEqual(stored.rows.map((row) => row.used_at !== null), [false, true, false], '只有成功取得号码的地区才被消耗');
+      assert.deepEqual(stored.rows.map((row) => row.used_at !== null), [false, true], '仅记录已尝试的地区，并标记成功的尝试');
     } finally { await app.close(); }
   });
 
@@ -1193,7 +1206,7 @@ if (!databaseUrl) {
     } finally { await opened.app.close(); }
   });
 
-  test('三个候选地区均明确无库存时保留全部地区和获取额度', async () => {
+  test('三个候选地区均无预算内库存时不向供应商请求号码', async () => {
     const fixedNow = new Date('2026-08-04T12:00:00.000Z');
     let inventoryAvailable = true;
     const attemptedCountries: number[] = [];
@@ -1222,12 +1235,12 @@ if (!databaseUrl) {
       assert.equal(response.statusCode, 409);
       assert.match(response.body, /当前暂无可用号码，请稍后重试/);
       assert.match(response.body, /获取号码/);
-      assert.match(response.body, /剩余号码获取额度：3 · 实际能否获取取决于供应商库存/);
+      assert.doesNotMatch(response.body, /剩余号码获取额度/);
       assert.doesNotMatch(response.body, /请联系发送者/);
       const refreshed = await app.inject({
         method: 'GET', url: `/a/${token}`,
       });
-      assert.match(refreshed.body, /剩余号码获取额度：3 · 实际能否获取取决于供应商库存/);
+      assert.doesNotMatch(refreshed.body, /剩余号码获取额度/);
       assert.deepEqual(attemptedCountries, []);
       const candidates = await database.pool.query<{ used_at: Date | null }>(
         `SELECT candidate.used_at FROM authorization_candidate_countries candidate
@@ -1235,11 +1248,11 @@ if (!databaseUrl) {
          WHERE auth.token_suffix = $1 ORDER BY candidate.position`,
         [token.slice(-3)],
       );
-      assert.deepEqual(candidates.rows.map((candidate) => candidate.used_at), [null, null, null]);
+      assert.deepEqual(candidates.rows.map((candidate) => candidate.used_at), []);
     } finally { await app.close(); }
   });
 
-  test('八个候选位置在领取前不展示额度，无库存重试不消耗且成功后只减少一次', async () => {
+  test('八个候选位置在领取和重试时均不展示额度', async () => {
     const fixedNow = new Date('2026-08-04T13:00:00.000Z');
     let stock = 0;
     let acquisitionCount = 0;
@@ -1271,22 +1284,22 @@ if (!databaseUrl) {
       const empty = await app.inject({ method: 'POST', url: `/a/${token}/numbers` });
       assert.equal(empty.statusCode, 409);
       assert.match(empty.body, /当前暂无可用号码，请稍后重试/);
-      assert.match(empty.body, /剩余号码获取额度：8 · 实际能否获取取决于供应商库存/);
+      assert.doesNotMatch(empty.body, /剩余号码获取额度/);
 
       const emptyAgain = await app.inject({ method: 'POST', url: `/a/${token}/numbers` });
       assert.equal(emptyAgain.statusCode, 409);
-      assert.match(emptyAgain.body, /剩余号码获取额度：8 · 实际能否获取取决于供应商库存/);
+      assert.doesNotMatch(emptyAgain.body, /剩余号码获取额度/);
 
       stock = 1;
       const acquired = await app.inject({ method: 'POST', url: `/a/${token}/numbers` });
       assert.equal(acquired.statusCode, 303);
       const acquiredPage = await app.inject({ method: 'GET', url: `/a/${token}` });
-      assert.match(acquiredPage.body, /剩余号码获取额度：7 · 实际能否获取取决于供应商库存/);
+      assert.doesNotMatch(acquiredPage.body, /剩余号码获取额度/);
       assert.equal(acquisitionCount, 1);
     } finally { await app.close(); }
   });
 
-  test('十个重复地区候选位置逐个消费，第十个号码只能结束使用', async () => {
+  test('十个重复地区候选位置轮转到第十位后回到第一位', async () => {
     let now = new Date('2026-08-04T14:00:00.000Z');
     let acquisitionCount = 0;
     const heroSms = scriptedHeroSms({
@@ -1313,11 +1326,11 @@ if (!databaseUrl) {
       const claimed = await app.inject({ method: 'POST', url: `/a/${token}/numbers` });
       assert.equal(claimed.statusCode, 303);
 
-      for (let usedCount = 1; usedCount < 10; usedCount += 1) {
+      for (let index = 1; index <= 10; index += 1) {
         now = new Date(now.getTime() + 120_000);
         const page = await app.inject({ method: 'GET', url: `/a/${token}` });
         assert.match(page.body, /更换号码/);
-        assert.match(page.body, new RegExp(`剩余号码获取额度：${10 - usedCount}`));
+        assert.doesNotMatch(page.body, /剩余号码获取额度/);
         const replacementResponse: InjectionResponse = await app.inject({
           method: 'POST', url: `/a/${token}/replacement/confirm`,
           headers: { 'content-type': 'application/x-www-form-urlencoded' },
@@ -1326,25 +1339,19 @@ if (!databaseUrl) {
         assert.equal(replacementResponse.statusCode, 303);
       }
 
-      now = new Date(now.getTime() + 120_000);
-      const finalPage = await app.inject({ method: 'GET', url: `/a/${token}` });
-      assert.match(finalPage.body, /结束使用/);
-      assert.doesNotMatch(finalPage.body, /更换号码/);
-      assert.match(finalPage.body, /剩余号码获取额度：0/);
-      assert.equal(acquisitionCount, 10);
-
-      const ending = await app.inject({
-        method: 'POST', url: `/a/${token}/replacement/confirm`,
-        headers: { 'content-type': 'application/x-www-form-urlencoded' },
-        payload: 'replacement=confirm',
-      });
-      assert.equal(ending.statusCode, 303);
-      const terminal = await app.inject({ method: 'GET', url: `/a/${token}` });
-      assert.match(terminal.body, /可用号码次数已用尽，请联系发送者/);
+      assert.equal(acquisitionCount, 11);
+      const positions = await database.pool.query<{ configured_position: number }>(
+        `SELECT candidate.configured_position
+         FROM authorization_candidate_countries candidate
+         JOIN activation_authorizations auth ON auth.id = candidate.authorization_id
+         WHERE auth.token_hash = $1 ORDER BY candidate.position`,
+        [tokenHash(token)],
+      );
+      assert.deepEqual(positions.rows.map((row) => row.configured_position), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1]);
     } finally { await app.close(); }
   });
 
-  test('八个候选位置已消费五个后激活超时，仍可手动获取下一个号码', async () => {
+  test('轮转到第五个位置后激活超时，仍可手动获取下一个号码', async () => {
     let now = new Date('2026-08-04T16:00:00.000Z');
     let acquisitionCount = 0;
     let currentActivationId = '';
@@ -1397,7 +1404,7 @@ if (!databaseUrl) {
       now = new Date(currentAcquiredAt.getTime() + 1_200_000);
       const timedOut = await app.inject({ method: 'GET', url: `/a/${token}` });
       assert.match(timedOut.body, /号码已过期/);
-      assert.match(timedOut.body, /剩余号码获取额度：3 · 实际能否获取取决于供应商库存/);
+      assert.doesNotMatch(timedOut.body, /剩余号码获取额度/);
       assert.match(timedOut.body, /获取下一个号码/);
 
       const next = await app.inject({ method: 'POST', url: `/a/${token}/numbers` });
@@ -1406,7 +1413,7 @@ if (!databaseUrl) {
     } finally { await app.close(); }
   });
 
-  test('无库存位置不消耗额度，库存恢复后下一次仍按原始位置优先', async () => {
+  test('无库存时不推进轮转，库存恢复后从原起点尝试', async () => {
     const fixedNow = new Date('2026-08-04T18:00:00.000Z');
     let inventory: 'available' | 'empty' | 'recovered' = 'available';
     const attemptedCountries: number[] = [];
@@ -1455,7 +1462,7 @@ if (!databaseUrl) {
          WHERE auth.token_suffix = $1 ORDER BY candidate.position`,
         [token.slice(-3)],
       );
-      assert.deepEqual(candidates.rows.map((candidate) => candidate.used_at !== null), [true, false, false]);
+      assert.deepEqual(candidates.rows.map((candidate) => candidate.used_at !== null), [true]);
     } finally { await app.close(); }
   });
 
@@ -1504,7 +1511,7 @@ if (!databaseUrl) {
     } finally { await app.close(); }
   });
 
-  test('明确获取失败不消耗地区或额度，管理员处理后可通过同一授权链接重试', async () => {
+  test('明确获取失败不推进轮转，管理员处理后可通过同一授权链接重试', async () => {
     const fixedNow = new Date('2026-08-05T00:00:00.000Z');
     const definiteKinds = ['balance', 'authentication', 'account', 'request', 'rate-limit', 'provider'] as const;
     let failureKind: typeof definiteKinds[number] | undefined = definiteKinds[0];
@@ -1526,9 +1533,9 @@ if (!databaseUrl) {
         const failed = await app.inject({ method: 'POST', url: `/a/${token}/numbers` });
         assert.equal(failed.statusCode, 503);
         assert.match(failed.body, /暂时无法获取号码，请联系发送者/);
-        assert.match(failed.body, /剩余号码获取额度：3 · 实际能否获取取决于供应商库存/);
+        assert.doesNotMatch(failed.body, /剩余号码获取额度/);
         const refreshed = await app.inject({ method: 'GET', url: `/a/${token}` });
-        assert.match(refreshed.body, /剩余号码获取额度：3 · 实际能否获取取决于供应商库存/);
+        assert.doesNotMatch(refreshed.body, /剩余号码获取额度/);
         const unused = await database.pool.query<{ count: string }>(
           `SELECT count(*)::text AS count FROM authorization_candidate_countries
            WHERE authorization_id = (SELECT id FROM activation_authorizations WHERE token_suffix = $1)
@@ -2212,14 +2219,19 @@ if (!databaseUrl) {
     let polledCode: string | undefined;
     const heroSms = scriptedHeroSms({
       getNumber: async () => ({ activationId, phoneNumber: '+14155550123', activationCost: 0.8, currency: 'USD', activationTime: now, activationEndTime: new Date(now.getTime() + 1_200_000) }),
-      activationStatus: async () => ({ delivered: true, receivedAt: new Date('2026-08-10T00:03:00.000Z'), text: 'OpenAI unusual delivery body', ...(polledCode ? { code: polledCode } : {}) }),
+      activationStatus: async (id) => id === activationId
+        ? { delivered: true, receivedAt: new Date('2026-08-10T00:03:00.000Z'), text: 'OpenAI unusual delivery body', ...(polledCode ? { code: polledCode } : {}) }
+        : { delivered: false },
     });
     const opened = await openApplication(heroSms, () => now);
     try {
       const session = await login(opened.app);
       const created = await createAuthorization(opened.app, session);
       const token = created.body.match(/\/a\/([A-Za-z0-9_-]{43})/)?.[1]; assert.ok(token);
-      await opened.app.inject({ method: 'POST', url: `/a/${token}/numbers` });
+      const authorization = await opened.database.authorizationByTokenHash(tokenHash(token));
+      assert.ok(authorization);
+      const detailPath = `/${config.adminPath}/authorizations/${authorization.id}`;
+      assert.equal((await opened.app.inject({ method: 'POST', url: `/a/${token}/numbers` })).statusCode, 303);
 
       now = new Date('2026-08-10T00:03:00.000Z');
       await opened.app.close();
@@ -2235,9 +2247,8 @@ if (!databaseUrl) {
         assert.doesNotMatch(recipient.body, /OpenAI unusual delivery body/);
 
         const recoveredSession = await login(recovered.app);
-        const home = await recovered.app.inject({ method: 'GET', url: `/${config.adminPath}`, headers: { cookie: recoveredSession.cookie } });
-        const detailPath = home.body.match(/href="(\/control7\/authorizations\/[0-9a-f-]{36})"/)?.[1]; assert.ok(detailPath);
         const detail = await recovered.app.inject({ method: 'GET', url: detailPath, headers: { cookie: recoveredSession.cookie } });
+        assert.equal(detail.statusCode, 200);
         assert.match(detail.body, /OpenAI unusual delivery body/);
 
         polledCode = '731904';
@@ -2253,10 +2264,10 @@ if (!databaseUrl) {
         const expired = await openApplication(heroSms, () => now);
         try {
           const expiredSession = await login(expired.app);
-          const expiredHome = await expired.app.inject({ method: 'GET', url: `/${config.adminPath}`, headers: { cookie: expiredSession.cookie } });
-          const expiredDetailPath = expiredHome.body.match(/href="(\/control7\/authorizations\/[0-9a-f-]{36})"/)?.[1]; assert.ok(expiredDetailPath);
-          const detail = await expired.app.inject({ method: 'GET', url: expiredDetailPath, headers: { cookie: expiredSession.cookie } });
+          const detail = await expired.app.inject({ method: 'GET', url: detailPath, headers: { cookie: expiredSession.cookie } });
+          assert.equal(detail.statusCode, 200);
           assert.doesNotMatch(detail.body, /OpenAI unusual delivery body|731904/);
+          assert.equal((await expired.app.inject({ method: 'GET', url: `/a/${token}` })).statusCode, 404);
         } finally { await expired.app.close(); }
       } finally { await recovered.app.close().catch(() => undefined); }
     } finally { await opened.app.close().catch(() => undefined); }
@@ -2671,7 +2682,7 @@ if (!databaseUrl) {
 
       const replacement = await app.inject({ method: 'GET', url: `/a/${token}` });
       assert.match(replacement.body, /20 7946 0123/);
-      assert.match(replacement.body, /剩余号码获取额度：1 · 实际能否获取取决于供应商库存/);
+      assert.doesNotMatch(replacement.body, /剩余号码获取额度/);
       const oldData = await database.pool.query<{ status: string; phone_number: string | null; sms_code: string | null; sms_text: string | null }>(
         'SELECT status, phone_number, sms_code, sms_text FROM supplier_activations WHERE provider_activation_id = $1', [cancelledActivationId],
       );
@@ -2722,7 +2733,7 @@ if (!databaseUrl) {
     } finally { await app.close(); }
   });
 
-  test('第三个号码满两分钟后显示结束使用，确认结束后进入额度用尽提示且链接保持可用至领取期限', async () => {
+  test('旧额度用尽链接在保存新顺序后仍保持已结束，提示保留至领取期限', async () => {
     let now = new Date('2026-08-12T06:00:00.000Z');
     const activationIds = [0, 1, 2].map(() => randomUUID());
     let getNumberCalls = 0;
@@ -2752,27 +2763,22 @@ if (!databaseUrl) {
       assert.equal((await app.inject({ method: 'POST', url: `/a/${token}/replacement/confirm`, headers: { 'content-type': 'application/x-www-form-urlencoded' }, payload: 'replacement=confirm' })).statusCode, 303);
       assert.equal(getNumberCalls, 3);
 
-      now = new Date('2026-08-12T06:05:59.999Z');
-      const before = await app.inject({ method: 'GET', url: `/a/${token}` });
-      assert.match(before.body, /再等/);
-      assert.match(before.body, /<button[^>]*disabled[^>]*>结束使用<\/button>/);
-      const tooEarly = await app.inject({ method: 'POST', url: `/a/${token}/replacement` });
-      assert.equal(tooEarly.statusCode, 409);
-
-      now = new Date('2026-08-12T06:06:00.000Z');
-      const page = await app.inject({ method: 'GET', url: `/a/${token}` });
-      assert.match(page.body, /仍长时间未收到验证码，可点击结束使用并联系管理员|结束使用/);
-      assert.doesNotMatch(page.body, /更换号码/);
-      const confirmation = await app.inject({ method: 'POST', url: `/a/${token}/replacement` });
-      assert.equal(confirmation.statusCode, 200);
-      assert.match(confirmation.body, /结束使用此号码|结束后当前号码将不能继续使用|继续等待|确认结束/);
-      const waited = await app.inject({ method: 'POST', url: `/a/${token}/replacement/confirm`, headers: { 'content-type': 'application/x-www-form-urlencoded' }, payload: 'replacement=wait' });
-      assert.equal(waited.statusCode, 303);
+      await database.transaction(async (client) => {
+        await client.query(
+          "UPDATE supplier_activations SET status = 'cancelled', phone_number = NULL WHERE provider_activation_id = $1",
+          [activationIds[2]],
+        );
+        await client.query(
+          "UPDATE activation_authorizations SET status = 'ended', ended_reason = 'quota_exhausted', ended_at = $2 WHERE token_hash = $1",
+          [tokenHash(token), now],
+        );
+      });
+      assert.equal((await post(app, session, `/${config.adminPath}/settings`, {
+        candidateCount: '3', candidate1: '3', candidate2: '2', candidate3: '1', maxPricePerNumber: '0.11',
+      })).statusCode, 303);
+      assert.equal((await app.inject({ method: 'POST', url: `/a/${token}/numbers` })).statusCode, 409);
       assert.equal(cancelCalls, 2);
-      const ended = await app.inject({ method: 'POST', url: `/a/${token}/replacement/confirm`, headers: { 'content-type': 'application/x-www-form-urlencoded' }, payload: 'replacement=confirm' });
-      assert.equal(ended.statusCode, 303);
-      assert.equal(cancelCalls, 3);
-      assert.equal(getNumberCalls, 3, '结束使用绝不能获取第四个号码');
+      assert.equal(getNumberCalls, 3);
 
       const prompt = await app.inject({ method: 'GET', url: `/a/${token}` });
       assert.match(prompt.body, /可用号码次数已用尽，请联系发送者/);
@@ -2863,7 +2869,7 @@ if (!databaseUrl) {
     }
   });
 
-  test('第三个号码结束使用与短信竞争时保留短信结果并进入结果窗口，不进入额度终局', async () => {
+  test('第三个号码尝试轮转换号与短信竞争时保留短信结果并进入结果窗口', async () => {
     let now = new Date('2026-08-12T18:00:00.000Z');
     const activationIds = [0, 1, 2].map(() => randomUUID());
     let getNumberCalls = 0;
@@ -2907,13 +2913,15 @@ if (!databaseUrl) {
     } finally { await app.close(); }
   });
 
-  test('第三个号码取消结果不明确时不显示终局，重启确认取消后进入两分钟额度提示且不获取第四个号码', async () => {
+  test('末位取消结果不明确时等待，重启确认取消后按保存的新顺序取号', async () => {
     let now = new Date('2026-08-12T22:00:00.000Z');
-    const activationIds = [0, 1, 2].map(() => randomUUID());
+    const activationIds = [0, 1, 2, 3].map(() => randomUUID());
     let getNumberCalls = 0;
+    const countries: number[] = [];
     let reconciled = false;
     const heroSms = scriptedHeroSms({
-      getNumber: async () => {
+      getNumber: async (_service, country) => {
+        countries.push(country);
         const index = getNumberCalls;
         getNumberCalls += 1;
         return {
@@ -2947,9 +2955,12 @@ if (!databaseUrl) {
       now = new Date('2026-08-12T22:06:00.000Z');
       const ending = await opened.app.inject({ method: 'POST', url: `/a/${token}/replacement/confirm`, headers: { 'content-type': 'application/x-www-form-urlencoded' }, payload: 'replacement=confirm' });
       assert.equal(ending.statusCode, 202);
-      assert.match(ending.body, /正在结束使用/);
+      assert.match(ending.body, /正在更换号码/);
       assert.doesNotMatch(ending.body, /<section class="section-action"|剩余号码获取额度|可用号码次数已用尽|获取下一个号码/);
-      assert.equal(getNumberCalls, 3, '取消结果不明确前不得显示终局或获取第四个号码');
+      assert.equal(getNumberCalls, 3);
+      assert.equal((await post(opened.app, session, `/${config.adminPath}/settings`, {
+        candidateCount: '3', candidate1: '2', candidate2: '1', candidate3: '3', maxPricePerNumber: '0.11',
+      })).statusCode, 303);
     } finally { await opened.app.close(); }
 
     reconciled = true;
@@ -2960,9 +2971,9 @@ if (!databaseUrl) {
     try {
       const page = await restarted.app.inject({ method: 'GET', url: `/a/${token}` });
       assert.equal(page.statusCode, 200);
-      assert.match(page.body, /可用号码次数已用尽，请联系发送者/);
-      assert.doesNotMatch(page.body, /<section class="section-action"|剩余号码获取额度/);
-      assert.equal(getNumberCalls, 3, '重启确认取消后仍不得获取第四个号码');
+      assert.match(page.body, /英国/);
+      assert.doesNotMatch(page.body, /正在更换号码|剩余号码获取额度/);
+      assert.deepEqual(countries, [1, 2, 3, 2]);
     } finally { await restarted.app.close(); }
   });
 
@@ -3007,9 +3018,9 @@ if (!databaseUrl) {
     } finally { await restarted.app.close(); }
   });
 
-  test('第三个号码取消确认后窗口内迟到短信不恢复结果，两分钟额度提示保持', async () => {
+  test('末位换号确认后旧号码的迟到短信不覆盖新号码', async () => {
     let now = new Date('2026-08-12T20:00:00.000Z');
-    const activationIds = [0, 1, 2].map(() => randomUUID());
+    const activationIds = [0, 1, 2, 3].map(() => randomUUID());
     let getNumberCalls = 0;
     const heroSms = scriptedHeroSms({
       getNumber: async () => {
@@ -3038,12 +3049,12 @@ if (!databaseUrl) {
 
       now = new Date('2026-08-12T20:06:00.000Z');
       const ending = await app.inject({ method: 'POST', url: `/a/${token}/replacement/confirm`, headers: { 'content-type': 'application/x-www-form-urlencoded' }, payload: 'replacement=confirm' });
-      assert.equal(ending.statusCode, 303, '供应商明确确认取消后结束使用应立即完成');
+      assert.equal(ending.statusCode, 303, '供应商明确确认取消后应自动获取后继号码');
 
       now = new Date('2026-08-12T20:06:30.000Z');
       const webhook = await app.inject({
         method: 'POST', url: `/${config.heroSmsWebhookPath}`,
-        payload: { activationId: activationIds[2]!, service: 'openai', country: 1, receivedAt: '2026-08-12T20:06:30.000Z', code: '482913', text: 'late after cancel' },
+        payload: { activationId: activationIds[2]!, service: 'openai', country: 3, receivedAt: '2026-08-12T20:06:30.000Z', code: '482913', text: 'late after cancel' },
       });
       assert.equal(webhook.statusCode, 200);
       const state = await database.pool.query<{ activation_status: string; authorization_status: string; sms_code: string | null; sms_text: string | null }>(
@@ -3053,10 +3064,11 @@ if (!databaseUrl) {
          WHERE activation.provider_activation_id = $1`, [activationIds[2]!],
       );
       assert.equal(state.rows[0]?.activation_status, 'cancelled', '取消确认后送达的短信不得恢复激活');
-      assert.equal(state.rows[0]?.authorization_status, 'ended');
+      assert.equal(state.rows[0]?.authorization_status, 'in_progress');
       assert.deepEqual({ sms_code: state.rows[0]?.sms_code, sms_text: state.rows[0]?.sms_text }, { sms_code: null, sms_text: null });
       const page = await app.inject({ method: 'GET', url: `/a/${token}` });
-      assert.match(page.body, /可用号码次数已用尽，请联系发送者/);
+      assert.match(page.body, /美国/);
+      assert.equal(getNumberCalls, 4);
       assert.doesNotMatch(page.body, /482913|复制验证码|获取下一个号码/);
     } finally { await app.close(); }
   });
@@ -3108,7 +3120,7 @@ if (!databaseUrl) {
       assert.equal(getNumberCalls, 1, '激活超时不得在接收者离开页面后自动获取后继号码');
       const page = await timedOut.inject({ method: 'GET', url: `/a/${token}` });
       assert.match(page.body, /号码已过期/);
-      assert.match(page.body, /剩余号码获取额度：2 · 实际能否获取取决于供应商库存/);
+      assert.doesNotMatch(page.body, /剩余号码获取额度/);
       assert.match(page.body, /获取下一个号码/);
       assert.doesNotMatch(page.body, /415 555 0123/);
       const next = await timedOut.inject({ method: 'POST', url: `/a/${token}/numbers` });
@@ -3129,12 +3141,14 @@ if (!databaseUrl) {
     } finally { await reconciled.close(); }
   });
 
-  test('第三次激活超时后授权额度已用尽，可以继续创建新的待领取链接', async () => {
+  test('末位激活超时后，重启仍可手动取号并回到首位', async () => {
     let now = new Date('2026-08-14T06:00:00.000Z');
-    const activationIds = [0, 1, 2].map(() => randomUUID());
+    const activationIds = [0, 1, 2, 3].map(() => randomUUID());
     let acquisitionIndex = 0;
+    const countries: number[] = [];
     const heroSms = scriptedHeroSms({
-      getNumber: async () => {
+      getNumber: async (_service, country) => {
+        countries.push(country);
         const activationId = activationIds[acquisitionIndex]; assert.ok(activationId);
         acquisitionIndex += 1;
         return {
@@ -3184,32 +3198,20 @@ if (!databaseUrl) {
     } finally { await activeRestart.close(); }
 
     now = new Date('2026-08-14T06:24:00.000Z');
-    const { app: timedOut, database } = await openApplication(heroSms, () => now);
+    const { app: timedOut } = await openApplication(heroSms, () => now);
     try {
       const page = await timedOut.inject({ method: 'GET', url: `/a/${token}` });
-      assert.match(page.body, /可用号码次数已用尽/);
-      assert.doesNotMatch(page.body, /获取下一个号码|获取号码/);
+      assert.match(page.body, /号码已过期/);
+      assert.match(page.body, /获取下一个号码/);
+      assert.doesNotMatch(page.body, /可用号码次数已用尽/);
+      assert.equal(acquisitionIndex, 3);
 
-      const session = await login(timedOut);
-      const home = await timedOut.inject({ method: 'GET', url: `/${config.adminPath}`, headers: { cookie: session.cookie } });
-      assert.match(home.body, /已结束/);
-
-      // 模拟修复部署前已经确认第三次超时、但授权仍错误停在“进行中”的数据。
-      await database.pool.query(
-        "UPDATE activation_authorizations SET status = 'in_progress' WHERE token_suffix = $1",
-        [token.slice(-3)],
-      );
+      const next = await timedOut.inject({ method: 'POST', url: `/a/${token}/numbers` });
+      assert.equal(next.statusCode, 303);
+      assert.deepEqual(countries, [1, 2, 3, 1]);
     } finally { await timedOut.close(); }
-
-    const { app: migrated } = await openApplication(heroSms, () => now);
-    try {
-      const session = await login(migrated);
-      const home = await migrated.inject({ method: 'GET', url: `/${config.adminPath}`, headers: { cookie: session.cookie } });
-      assert.match(home.body, /已结束/);
-      const recreated = await createAuthorization(migrated, session);
-      assert.equal(recreated.statusCode, 201);
-    } finally { await migrated.close(); }
   });
+
 
   test('超时扫描后确认窗口内已送达短信时，接收者看到短信结果且不能再获取号码', async () => {
     let now = new Date('2026-08-15T06:00:00.000Z');
@@ -3615,7 +3617,7 @@ if (!databaseUrl) {
     } finally { await app.close(); }
   });
 
-  test('第三个号码跨过领取截止后结束使用，仍以获取额度用尽结束但链接立即失效且不获取第四个号码', async () => {
+  test('第三个号码跨过领取截止后结束使用，以领取期限届满结束并立即失效', async () => {
     let now = new Date('2026-08-01T00:00:00.000Z');
     const activationIds = [0, 1, 2].map(() => randomUUID());
     let getNumberCalls = 0;
@@ -3667,7 +3669,7 @@ if (!databaseUrl) {
         [activationIds[2]],
       );
       assert.equal(state.rows[0]?.status, 'ended');
-      assert.equal(state.rows[0]?.ended_reason, 'quota_exhausted');
+      assert.equal(state.rows[0]?.ended_reason, 'acquisition_expired');
       assert.equal(state.rows[0]?.token_hash, null, '领取期限已过，过期收尾同步清除 token');
     } finally { await app.close(); }
   });
@@ -4546,21 +4548,21 @@ if (!databaseUrl) {
 
       const detail = await app.inject({ method: 'GET', url: `/${config.adminPath}/authorizations/${authorizationIds[0]}`, headers: { cookie: session.cookie } });
       assert.equal(detail.statusCode, 200);
-      assert.match(detail.body, /位置 1 · 美国：<\/strong>⬜ 未消耗，无库存 · 08-05 08:10/);
-      assert.match(detail.body, /位置 2 · 美国：<\/strong>⬜ 未消耗，对账确认未取得号码 · 08-05 08:20/);
+      assert.match(detail.body, /位置 1 · 美国：<\/strong>未取得号码，无库存 · 08-05 08:10/);
+      assert.match(detail.body, /位置 2 · 美国：<\/strong>未取得号码，对账确认未取得号码 · 08-05 08:20/);
       assert.doesNotMatch(detail.body, /authorization-expired|sms-delivered|号码获取失败|获取时间 08-05 08:30/);
 
       const abnormalDetails = await Promise.all(authorizationIds.slice(1, 4).map((id) => app.inject({
         method: 'GET', url: `/${config.adminPath}/authorizations/${id}`, headers: { cookie: session.cookie },
       })));
-      assert.match(abnormalDetails[0]!.body, /⬜ 未消耗，⚠️ 余额不足 · 08-05 08:30/);
-      assert.match(abnormalDetails[0]!.body, /⬜ 未消耗，⚠️ 认证失败 · 08-05 08:40/);
-      assert.match(abnormalDetails[0]!.body, /⬜ 未消耗，⚠️ 账号不可用 · 08-05 08:50/);
-      assert.match(abnormalDetails[1]!.body, /⬜ 未消耗，⚠️ 号码请求被拒绝 · 08-05 09:00/);
-      assert.match(abnormalDetails[1]!.body, /⬜ 未消耗，⚠️ 请求过于频繁 · 08-05 09:10/);
-      assert.match(abnormalDetails[1]!.body, /⬜ 未消耗，⚠️ 服务暂时不可用 · 08-05 09:20/);
-      assert.match(abnormalDetails[2]!.body, /⬜ 未消耗，⚠️ 响应无法识别 · 08-05 09:30/);
-      assert.match(abnormalDetails[2]!.body, /⬜ 未消耗，⚠️ 号码获取失败 · 08-05 09:40/);
+      assert.match(abnormalDetails[0]!.body, /未取得号码，⚠️ 余额不足 · 08-05 08:30/);
+      assert.match(abnormalDetails[0]!.body, /未取得号码，⚠️ 认证失败 · 08-05 08:40/);
+      assert.match(abnormalDetails[0]!.body, /未取得号码，⚠️ 账号不可用 · 08-05 08:50/);
+      assert.match(abnormalDetails[1]!.body, /未取得号码，⚠️ 号码请求被拒绝 · 08-05 09:00/);
+      assert.match(abnormalDetails[1]!.body, /未取得号码，⚠️ 请求过于频繁 · 08-05 09:10/);
+      assert.match(abnormalDetails[1]!.body, /未取得号码，⚠️ 服务暂时不可用 · 08-05 09:20/);
+      assert.match(abnormalDetails[2]!.body, /未取得号码，⚠️ 响应无法识别 · 08-05 09:30/);
+      assert.match(abnormalDetails[2]!.body, /未取得号码，⚠️ 号码获取失败 · 08-05 09:40/);
       assert.doesNotMatch(abnormalDetails[2]!.body, /位置 3 · 美国：<\/strong>⬜ 未消耗.*active-activation/);
     } finally { await app.close(); }
   });
@@ -5145,8 +5147,8 @@ if (!databaseUrl) {
       assert.match(detail2.body, /领取时间/);
       assert.doesNotMatch(detail2.body, /新号码获取截止时间|获取额度：/);
       assert.match(detail2.body, /位置 1 · 美国：<\/strong>📩 等待短信/);
-      assert.match(detail2.body, /位置 2 · 英国：<\/strong>⬜ 未消耗/);
-      assert.match(detail2.body, /位置 3 · 法国：<\/strong>⬜ 未消耗/);
+      assert.doesNotMatch(detail2.body, /位置 2 · 英国：<\/strong>⬜ 未消耗/);
+      assert.doesNotMatch(detail2.body, /位置 3 · 法国：<\/strong>⬜ 未消耗/);
       assert.doesNotMatch(detail2.body, /候选地区|当前供应商激活/);
       assert.doesNotMatch(detail2.body, /报价|预检价格|库存/);
       assert.match(detail2.body, /撤销授权/);
@@ -5261,7 +5263,7 @@ if (!databaseUrl) {
       assert.match(pageStateA.body, /把号码填入验证界面，并点继续，然后点击下方按钮获取验证码/);
       assert.match(pageStateA.body, /点击获取验证码/);
       assert.doesNotMatch(pageStateA.body, /正在监听短信验证码/);
-      assert.match(pageStateA.body, /剩余号码获取额度：2 · 实际能否获取取决于供应商库存/);
+      assert.doesNotMatch(pageStateA.body, /剩余号码获取额度/);
       assert.match(pageStateA.body, /后可换号/);
       assert.match(pageStateA.body, /<button[^>]*disabled[^>]*>更换号码<\/button>/);
 
@@ -5275,7 +5277,7 @@ if (!databaseUrl) {
       // 2. 达到允许取消时间，处于前两个号码可操作状态（状态 B：可以换号）
       now = new Date('2026-08-04T14:32:00.000Z');
       const pageStateB = await app.inject({ method: 'GET', url: `/a/${token}` });
-      assert.match(pageStateB.body, /剩余号码获取额度：2 · 实际能否获取取决于供应商库存/);
+      assert.doesNotMatch(pageStateB.body, /剩余号码获取额度/);
       assert.match(pageStateB.body, /长时间未收到验证码，可点击更换号码/);
       assert.match(pageStateB.body, /<form[^>]*action="\/a\/[^\/]+\/replacement"/);
       assert.match(pageStateB.body, /<button[^>]*type="submit"[^>]*>更换号码<\/button>/);
@@ -5285,21 +5287,21 @@ if (!databaseUrl) {
       now = new Date('2026-08-04T14:34:00.000Z');
       await app.inject({ method: 'POST', url: `/a/${token}/replacement/confirm`, headers: { 'content-type': 'application/x-www-form-urlencoded' }, payload: 'replacement=confirm' });
 
-      // 3. 第三个号码等待状态（状态 C：等待结束使用）
+      // 3. 末位号码等待换号时间
       now = new Date('2026-08-04T14:34:00.000Z');
       const pageStateC = await app.inject({ method: 'GET', url: `/a/${token}` });
-      assert.match(pageStateC.body, /剩余号码获取额度：0/);
+      assert.doesNotMatch(pageStateC.body, /剩余号码获取额度/);
       assert.doesNotMatch(pageStateC.body, /供应商库存/);
-      assert.match(pageStateC.body, /再等/);
-      assert.match(pageStateC.body, /<button[^>]*disabled[^>]*>结束使用<\/button>/);
+      assert.match(pageStateC.body, /后可换号/);
+      assert.match(pageStateC.body, /<button[^>]*disabled[^>]*>更换号码<\/button>/);
 
-      // 4. 第三个号码可操作状态（状态 D：可以结束使用）
+      // 4. 末位号码达到换号时间
       now = new Date('2026-08-04T14:36:00.000Z');
       const pageStateD = await app.inject({ method: 'GET', url: `/a/${token}` });
-      assert.match(pageStateD.body, /剩余号码获取额度：0/);
+      assert.doesNotMatch(pageStateD.body, /剩余号码获取额度/);
       assert.doesNotMatch(pageStateD.body, /供应商库存/);
-      assert.match(pageStateD.body, /仍长时间未收到验证码，可点击结束使用并联系管理员/);
-      assert.match(pageStateD.body, /<button[^>]*type="submit"[^>]*>结束使用<\/button>/);
+      assert.match(pageStateD.body, /长时间未收到验证码，可点击更换号码/);
+      assert.match(pageStateD.body, /<button[^>]*type="submit"[^>]*>更换号码<\/button>/);
 
       // 5. 短信送达后结果可查看只读行为与结构化验证码结果
       await app.inject({
@@ -5418,7 +5420,7 @@ if (!databaseUrl) {
       // 未点按钮时消耗额度的动作只有取号：剩余额度保持 2
       await app.inject({ method: 'POST', url: `/a/${token}/verification-request` });
       const quotaPage = await app.inject({ method: 'GET', url: `/a/${token}` });
-      assert.match(quotaPage.body, /剩余号码获取额度：2 · 实际能否获取取决于供应商库存/);
+      assert.doesNotMatch(quotaPage.body, /剩余号码获取额度/);
       const candidateRow = await database.pool.query<{ used_count: string }>(
         'SELECT count(*)::text AS used_count FROM authorization_candidate_countries WHERE authorization_id = (SELECT id FROM activation_authorizations WHERE token_hash = $1) AND used_at IS NOT NULL',
         [tokenHash(token)],
@@ -5540,7 +5542,7 @@ if (!databaseUrl) {
       assert.match(secondPage.body, /把号码填入验证界面，并点继续，然后点击下方按钮获取验证码/);
       await app.inject({ method: 'POST', url: `/a/${token}/verification-request` });
 
-      // 第三个号码（已用尽额度）：确认结束使用
+      // 换到第三个号码
       now = new Date('2026-08-06T09:04:00.000Z');
       const ended = await app.inject({
         method: 'POST', url: `/a/${token}/replacement/confirm`,
@@ -5548,13 +5550,14 @@ if (!databaseUrl) {
         payload: 'replacement=confirm',
       });
       assert.equal(ended.statusCode, 303);
+      await database.pool.query('UPDATE activation_authorizations SET number_acquisition_expires_at = $2 WHERE token_hash = $1', [tokenHash(token), new Date('2026-08-06T09:06:00.000Z')]);
       now = new Date('2026-08-06T09:06:00.000Z');
       const endUse = await app.inject({
         method: 'POST', url: `/a/${token}/replacement/confirm`,
         headers: { 'content-type': 'application/x-www-form-urlencoded' },
         payload: 'replacement=confirm',
       });
-      assert.equal(endUse.statusCode, 303);
+      assert.equal(endUse.statusCode, 404);
 
       // 三个号码各自独立的等待起点与放弃时刻：两条计时互不覆盖
       const rows = await database.pool.query<{
@@ -5578,6 +5581,7 @@ if (!databaseUrl) {
   test('管理员撤销与授权到期收尾驱动的取消不写放弃时刻', async () => {
     let now = new Date('2026-08-07T00:00:00.000Z');
     const revokeActivationId = `abandon-revoke-${randomUUID()}`;
+    const expiryActivationId = `abandon-expiry-${randomUUID()}`;
     let revokeCancelCalls = 0;
     let getNumberCalls = 0;
     let expiryCancelCalls = 0;
@@ -5594,7 +5598,7 @@ if (!databaseUrl) {
         // 供应商取得时间恰为截止时刻，不交付并留给授权到期收尾取消。
         now = new Date('2026-08-08T12:00:00.000Z');
         return {
-          activationId: `abandon-expiry-${randomUUID()}`, phoneNumber: '+442079460123', activationCost: 0.8, currency: 'USD',
+          activationId: expiryActivationId, phoneNumber: '+442079460123', activationCost: 0.8, currency: 'USD',
           activationTime: new Date('2026-08-08T12:00:00.000Z'), activationEndTime: new Date('2026-08-08T12:20:00.000Z'),
         };
       },
@@ -5605,7 +5609,6 @@ if (!databaseUrl) {
       },
     });
     const { app, database } = await openApplication(heroSms, () => now);
-    let expiryToken = '';
     try {
       await resetAuthorizationTables(database);
       const session = await login(app);
@@ -5627,7 +5630,7 @@ if (!databaseUrl) {
 
       // 授权到期收尾：领取跨过截止不交付后，重启由到期取消任务收尾，不写放弃时刻
       const secondCreated = await createAuthorization(app, session);
-      expiryToken = secondCreated.body.match(/\/a\/([A-Za-z0-9_-]{43})/)?.[1] ?? ''; assert.ok(expiryToken);
+      const expiryToken = secondCreated.body.match(/\/a\/([A-Za-z0-9_-]{43})/)?.[1]; assert.ok(expiryToken);
       now = new Date('2026-08-07T12:00:00.000Z');
       const response = await app.inject({ method: 'POST', url: `/a/${expiryToken}/numbers` });
       assert.equal(response.statusCode, 404);
@@ -5638,14 +5641,13 @@ if (!databaseUrl) {
     const restarted = await openApplication(heroSms, () => now);
     try {
       assert.equal(expiryCancelCalls, 1);
-      const expiryRow = await restarted.database.pool.query<{ status: string; abandoned_at: Date | null }>(
-        `SELECT activation.status, activation.abandoned_at
+      const expiryRow = await restarted.database.pool.query<{ status: string; abandoned_at: Date | null; token_hash: string | null }>(
+        `SELECT activation.status, activation.abandoned_at, auth.token_hash
          FROM supplier_activations activation
          JOIN activation_authorizations auth ON auth.id = activation.authorization_id
-         WHERE auth.token_hash = $1`, [tokenHash(expiryToken)],
+         WHERE activation.provider_activation_id = $1`, [expiryActivationId],
       );
-      assert.equal(expiryRow.rows[0]?.status, 'cancelled');
-      assert.equal(expiryRow.rows[0]?.abandoned_at, null, '授权到期收尾驱动的取消不得写放弃时刻');
+      assert.deepEqual(expiryRow.rows[0], { status: 'cancelled', abandoned_at: null, token_hash: null });
     } finally { await restarted.app.close(); }
   });
 
@@ -5839,8 +5841,8 @@ if (!databaseUrl) {
       const acquiredAtPos = detailCompleted.body.indexOf('获取时间');
       const activationIdPos = detailCompleted.body.indexOf('激活 ID activation-1');
       assert.ok(acquiredAtPos > 0 && activationIdPos > 0 && acquiredAtPos < activationIdPos, '获取时间必须位于激活 ID 之前');
-      assert.match(detailCompleted.body, /位置 2 · 英国：<\/strong>⬜ 未消耗/);
-      assert.match(detailCompleted.body, /位置 3 · 法国：<\/strong>⬜ 未消耗/);
+      assert.doesNotMatch(detailCompleted.body, /位置 2 · 英国：<\/strong>⬜ 未消耗/);
+      assert.doesNotMatch(detailCompleted.body, /位置 3 · 法国：<\/strong>⬜ 未消耗/);
     } finally { await app.close(); }
   });
 
@@ -6160,6 +6162,7 @@ if (!databaseUrl) {
   test('撤销单短信送达时间在号码窗口外 → 对账仍按完成收尾并清除敏感数据，不恢复接收者访问', async () => {
     let now = new Date('2026-08-20T14:00:00.000Z');
     const activationId = `reconcile-revoked-late-${randomUUID()}`;
+    const deliveredAt = new Date('2026-08-20T14:25:00.000Z');
     const heroSms = scriptedHeroSms({
       getNumber: async () => ({
         activationId, phoneNumber: '+14155550123', activationCost: 0.8, currency: 'USD',
@@ -6168,11 +6171,12 @@ if (!databaseUrl) {
       cancelActivation: async () => {
         throw new HeroSmsResponseError('uncertain');
       },
-      activationStatus: async () => ({
-        delivered: true, code: '998877', text: 'Your code is 998877',
-        receivedAt: new Date('2026-08-20T14:25:00.000Z'), // 窗口 [14:00, 14:20) 之外
-      }),
+      activationStatus: async () => {
+        if (now < deliveredAt) throw new HeroSmsResponseError('uncertain');
+        return { delivered: true, code: '998877', text: 'Your code is 998877', receivedAt: deliveredAt };
+      },
     });
+    await resetTablesBeforeApplication();
     const { app, database } = await openApplication(heroSms, () => now);
     try {
       await resetAuthorizationTables(database);
@@ -6191,17 +6195,44 @@ if (!databaseUrl) {
       });
       assert.equal(replacing.statusCode, 202);
 
-      // 号码窗口结束后短信才送达（14:25 在窗口 [14:00, 14:20) 之外）；撤销触发立即对账：
-      // 撤销单不受窗口约束，按完成收尾并释放号码。
-      now = new Date('2026-08-20T14:25:00.000Z');
-      await post(app, session, `/${config.adminPath}/authorizations/${id}/revoke`, {});
+      const getAttempt = async () => (await database.pool.query<{
+        status: string; cancellation_retry_after: Date | null; cancellation_reconciliation_claim_token: string | null;
+      }>(
+        `SELECT status, cancellation_retry_after, cancellation_reconciliation_claim_token
+         FROM supplier_activations WHERE provider_activation_id = $1`, [activationId],
+      )).rows[0];
+      await waitFor(async () => {
+        const attempt = await getAttempt();
+        return Boolean(attempt?.cancellation_retry_after && attempt.cancellation_reconciliation_claim_token === null);
+      }, 2_000);
 
-      const state = await database.pool.query<{ status: string; phone_number: string | null }>(
-        'SELECT status, phone_number FROM supplier_activations WHERE provider_activation_id = $1',
+      // 窗口外的送达先由换号对账记录，随后撤销仍能在正常重试时间处理同一条短信。
+      const detailPath = `/${config.adminPath}/authorizations/${id}`;
+      now = deliveredAt;
+      await app.inject({ method: 'GET', url: detailPath, headers: { cookie: session.cookie } });
+      const nextRetryAt = new Date(deliveredAt.getTime() + 60_000);
+      await waitFor(async () => {
+        const attempt = await getAttempt();
+        return attempt?.cancellation_retry_after?.getTime() === nextRetryAt.getTime()
+          && attempt.cancellation_reconciliation_claim_token === null;
+      }, 2_000);
+      const lateEvent = await database.pool.query('SELECT 1 FROM hero_sms_events WHERE provider_activation_id = $1', [activationId]);
+      assert.equal(lateEvent.rowCount, 1);
+      assert.equal((await getAttempt())?.status, 'cancellation_confirming');
+
+      const revoked = await post(app, session, `${detailPath}/revoke`, {});
+      assert.equal(revoked.statusCode, 303);
+      assert.equal((await app.inject({ method: 'GET', url: `/a/${token}` })).statusCode, 404);
+
+      now = nextRetryAt;
+      await app.inject({ method: 'GET', url: detailPath, headers: { cookie: session.cookie } });
+      await waitFor(async () => (await getAttempt())?.status === 'completion_confirming', 2_000);
+
+      const state = await database.pool.query<{ status: string; phone_number: string | null; sms_code: string | null; sms_text: string | null }>(
+        'SELECT status, phone_number, sms_code, sms_text FROM supplier_activations WHERE provider_activation_id = $1',
         [activationId],
       );
-      assert.equal(state.rows[0]?.status, 'completion_confirming');
-      assert.equal(state.rows[0]?.phone_number, null, '撤销单敏感数据应清除');
+      assert.deepEqual(state.rows[0], { status: 'completion_confirming', phone_number: null, sms_code: null, sms_text: null });
 
       const recipientPage = await app.inject({ method: 'GET', url: `/a/${token}` });
       assert.equal(recipientPage.statusCode, 404, '接收者访问权限不恢复');
@@ -6632,11 +6663,12 @@ if (!databaseUrl) {
         assert.equal(response.statusCode, 303);
       };
 
-      // 前两个号码换号成功并自动获取后继号码；第三个号码已用尽额度，结束使用取消返回 too-early。
+      // 前两个号码换号成功并自动获取后继号码；第三个号码跨过领取期限，结束使用取消返回 too-early。
       now = new Date('2026-08-21T11:02:05.000Z');
       await replace();
       now = new Date('2026-08-21T11:04:10.000Z');
       await replace();
+      await database.pool.query('UPDATE activation_authorizations SET number_acquisition_expires_at = $2 WHERE token_hash = $1', [tokenHash(token), new Date('2026-08-21T11:06:15.000Z')]);
       now = new Date('2026-08-21T11:06:15.000Z');
       const ending = await app.inject({
         method: 'POST', url: `/a/${token}/replacement/confirm`,
@@ -6658,7 +6690,7 @@ if (!databaseUrl) {
       assert.equal(thirdActivation.rows[0]?.cancellation_retry_after?.getTime(), now.getTime() + 60_000);
     } finally { await app.close(); }
 
-    // 重试期限到达后重启：自动重试结束使用取消并进入额度用尽终局。
+    // 重试期限到达后重启：自动重试结束使用取消并按领取期限届满结束。
     now = new Date('2026-08-21T11:07:15.000Z');
     const restarted = await openApplication(heroSms, () => now);
     try {
@@ -6671,7 +6703,7 @@ if (!databaseUrl) {
         [activateIds[0]!],
       );
       assert.equal(terminal.rows[0]?.authorization_status, 'ended');
-      assert.equal(terminal.rows[0]?.ended_reason, 'quota_exhausted');
+      assert.equal(terminal.rows[0]?.ended_reason, 'acquisition_expired');
       assert.equal(terminal.rows[0]?.activation_status, 'cancelled');
       assert.equal(getNumberCalls, 3, '结束使用后不得获取第四个号码');
     } finally { await restarted.app.close();
@@ -7026,6 +7058,7 @@ if (!databaseUrl) {
       assert.equal(await replace(), 303);
       now = new Date('2026-08-30T10:04:10.000Z');
       assert.equal(await replace(), 303);
+      await firstApp.database.pool.query('UPDATE activation_authorizations SET number_acquisition_expires_at = $2 WHERE token_hash = $1', [tokenHash(token), new Date('2026-08-30T10:06:15.000Z')]);
       now = new Date('2026-08-30T10:06:15.000Z');
       assert.equal(await replace(), 202);
       assert.equal(getNumberCalls, 3);
@@ -8092,7 +8125,7 @@ if (!databaseUrl) {
         { countryId: 3, countryName: '法国' },
       ], 0.20);
 
-      // 换号：已领取的授权再次请求取号，实时读取 DB 最新最高价 0.20；国家 1（位置 1）尚未消耗且此时预算内库存为 10 > 0
+      // 换号：已领取的授权再次请求取号，实时读取 DB 最新最高价 0.20；位置 3 没有库存时绕回位置 1
       now = new Date(now.getTime() + 130_000);
       const replaceResponse = await app.inject({
         method: 'POST', url: `/a/${token}/replacement/confirm`,

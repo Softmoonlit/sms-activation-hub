@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 
 import type { PoolClient } from 'pg';
 
-import { AUTHORIZATION_STATUS_LABELS, AuthorizationTokenSuffixCollisionError, Database, type AuthorizationListDisplayStatus, type AuthorizationListPage, type AuthorizationListQuery, type AuthorizationStatus } from './database.js';
+import { AUTHORIZATION_STATUS_LABELS, AuthorizationTokenSuffixCollisionError, Database, type AuthorizationListDisplayStatus, type AuthorizationListPage, type AuthorizationListQuery, type AuthorizationStatus, type CompleteDefaultCandidateLocation } from './database.js';
 import { budgetStockAtPrice, HeroSmsResponseError, type HeroSms, type HeroSmsActivationRecord, type HeroSmsActivationStatus, type HeroSmsCountry, type HeroSmsNumber, type HeroSmsOffer } from './herosms.js';
 
 const CLAIM_ACQUISITION_LIFETIME_MS = 24 * 60 * 60 * 1000;
@@ -121,7 +121,7 @@ export interface RecipientAuthorizationView {
   acquiredAt?: Date;
   cancelAvailableAt?: Date;
   numberExpiresAt?: Date;
-  remainingNumberCount?: number;
+  legacyQuotaExhausted?: boolean;
   acquisitionState?: 'confirming' | 'manual';
   currentNumberAction?: 'replace' | 'end';
   currentNumberActionAvailable?: boolean;
@@ -155,15 +155,9 @@ interface NumberAcquisitionOptions {
   clearPendingReplacement: boolean;
 }
 
-type PreparedNumberCandidate = {
-  position: number;
-  countryId: number;
-  requestedPrice: number;
-};
-
 type PreparedNumberAcquisition =
-  | { kind: 'expired' | 'unavailable' | 'already-active' | 'no-candidates' | 'configuration-error' }
-  | { kind: 'ready'; candidates: PreparedNumberCandidate[] };
+  | { kind: 'expired' | 'unavailable' | 'already-active' | 'configuration-error' }
+  | { kind: 'ready'; candidates: CompleteDefaultCandidateLocation[]; revision: string; maxPrice: number };
 
 export interface HeroSmsWebhookEvent {
   activationId: string;
@@ -301,21 +295,6 @@ export class ActivationAuthorizations {
   async expireDue(): Promise<void> {
     await this.database.expireDueAuthorizations(this.now());
     await this.deleteExpiredSensitiveDeliveryData();
-  }
-
-  private async endForExhaustedQuota(client: PoolClient, authorizationId: string, now: Date): Promise<void> {
-    // 配额用尽统一失效规则：转 ended（quota_exhausted）但保留 token_hash 与敏感交付数据，
-    // 接收者访问资格与数据清除统一由领取期限（领取 + 24 小时）控制。
-    await client.query(
-      `UPDATE activation_authorizations auth
-       SET status = 'ended', ended_reason = $2, ended_at = $3, last_activity_at = $3
-       WHERE auth.id = $1 AND auth.status = 'in_progress'
-         AND NOT EXISTS (
-           SELECT 1 FROM authorization_candidate_countries candidate
-           WHERE candidate.authorization_id = auth.id AND candidate.used_at IS NULL
-         )`,
-      [authorizationId, QUOTA_EXHAUSTED_ENDED_REASON, now],
-    );
   }
 
   async nextRecipientAccessExpiry(): Promise<Date | undefined> {
@@ -532,7 +511,7 @@ export class ActivationAuthorizations {
               auth.number_acquisition_expires_at,
               auth.ended_at, auth.ended_reason, auth.last_activity_at,
               candidate.country_name, activation.status AS activation_status, activation.expires_at AS number_expires_at,
-              activation.provider_activation_id, candidate.position AS activation_position,
+              activation.provider_activation_id, COALESCE(candidate.configured_position, candidate.position) AS activation_position,
               activation.activation_cost::text AS activation_cost, activation.currency AS activation_currency,
               activation.phone_number, activation.sms_code, activation.sms_text,
               (SELECT count(*) FROM authorization_candidate_countries candidate WHERE candidate.authorization_id = auth.id AND candidate.used_at IS NOT NULL)::text AS used_count,
@@ -546,7 +525,7 @@ export class ActivationAuthorizations {
          SELECT * FROM supplier_activations item WHERE item.authorization_id = auth.id ORDER BY item.acquired_at DESC LIMIT 1
        ) activation ON true
        LEFT JOIN LATERAL (
-         SELECT request.status, request.candidate_position, candidate.country_name
+         SELECT request.status, COALESCE(candidate.configured_position, candidate.position) AS candidate_position, candidate.country_name
          FROM number_acquisition_requests request
          JOIN authorization_candidate_countries candidate
            ON candidate.authorization_id = request.authorization_id AND candidate.position = request.candidate_position
@@ -565,7 +544,7 @@ export class ActivationAuthorizations {
         position: number; country_name: string; used_at: Date | null;
         recent_result_kind: 'confirmed_absent' | 'failed' | null; recent_result_error_kind: string | null; recent_result_updated_at: Date | null;
       }>(
-        `SELECT candidate.position, candidate.country_name, candidate.used_at,
+        `SELECT COALESCE(candidate.configured_position, candidate.position) AS position, candidate.country_name, candidate.used_at,
                 recent.status AS recent_result_kind, recent.error_kind AS recent_result_error_kind,
                 recent.updated_at AS recent_result_updated_at
          FROM authorization_candidate_countries candidate
@@ -587,7 +566,7 @@ export class ActivationAuthorizations {
         acquired_at: Date; refund_amount: string | null; refund_reconciliation_status: 'pending' | 'resolved';
         verification_requested_at: Date | null; abandoned_at: Date | null; sms_received_at: Date | null; phone_number: string | null;
       }>(
-        `SELECT candidate.position, candidate.country_name, activation.provider_activation_id, activation.status, activation.activation_cost::text, activation.currency, activation.acquired_at,
+        `SELECT COALESCE(candidate.configured_position, candidate.position) AS position, candidate.country_name, activation.provider_activation_id, activation.status, activation.activation_cost::text, activation.currency, activation.acquired_at,
                 refund.amount::text AS refund_amount, activation.refund_reconciliation_status,
                 activation.verification_requested_at, activation.abandoned_at, activation.sms_received_at, activation.phone_number
          FROM supplier_activations activation
@@ -691,7 +670,7 @@ export class ActivationAuthorizations {
     const result = await this.database.pool.query<{
       id: string; status: AuthorizationStatus; ended_reason: string | null;
       number_acquisition_expires_at: Date | null; country_name: string | null; phone_number: string | null;
-      acquired_at: Date | null; cancel_available_at: Date | null; number_expires_at: Date | null; used_count: string; candidate_count: string;
+      acquired_at: Date | null; cancel_available_at: Date | null; number_expires_at: Date | null; has_acquired_number: boolean;
       acquisition_status: 'requesting' | 'reconciling' | 'manual' | null; activation_status: string | null; end_use_pending: boolean | null; sms_code: string | null;
       last_activation_status: string | null; last_activation_timed_out_at: Date | null;
       verification_requested_at: Date | null;
@@ -701,8 +680,7 @@ export class ActivationAuthorizations {
               activation.cancel_available_at, activation.expires_at AS number_expires_at,
               activation.status AS activation_status, activation.end_use_pending, activation.sms_code,
               activation.verification_requested_at,
-              (SELECT count(*) FROM authorization_candidate_countries candidate_count WHERE candidate_count.authorization_id = auth.id)::text AS candidate_count,
-              (SELECT count(*) FROM authorization_candidate_countries used WHERE used.authorization_id = auth.id AND used.used_at IS NOT NULL)::text AS used_count,
+              EXISTS (SELECT 1 FROM supplier_activations item WHERE item.authorization_id = auth.id) AS has_acquired_number,
               acquisition.status AS acquisition_status, last_activation.status AS last_activation_status,
               last_activation.timed_out_at AS last_activation_timed_out_at
        FROM activation_authorizations auth
@@ -730,11 +708,10 @@ export class ActivationAuthorizations {
       && !(authorization.status === 'in_progress'
         && authorization.acquisition_status && ['requesting', 'reconciling', 'manual'].includes(authorization.acquisition_status))) {
       await this.database.expireAuthorization(authorization.id, now);
-      return { state: 'not-found', hasAcquiredNumber: Number(authorization.used_count) > 0 };
+      return { state: 'not-found', hasAcquiredNumber: authorization.has_acquired_number };
     }
     const expiresAt = optionalDate(authorizationAcquisitionDeadline(authorization));
-    const hasAcquiredNumber = Number(authorization.used_count) > 0;
-    const remainingNumberCount = Number(authorization.candidate_count) - Number(authorization.used_count);
+    const hasAcquiredNumber = authorization.has_acquired_number;
     if (authorization.status === 'unclaimed') {
       return {
         state: 'available', hasAcquiredNumber,
@@ -744,7 +721,7 @@ export class ActivationAuthorizations {
     if (authorization.status === 'ended'
       && authorization.ended_reason === QUOTA_EXHAUSTED_ENDED_REASON) {
       // 配额用尽不再有独立提示期：token 保留至领取期限，提示随链接 24 小时自然过期一起消失。
-      return { state: 'claimed', hasAcquiredNumber, remainingNumberCount, ...(expiresAt ? { expiresAt } : {}) };
+      return { state: 'claimed', hasAcquiredNumber, legacyQuotaExhausted: true, ...(expiresAt ? { expiresAt } : {}) };
     }
     if (authorization.status === 'ended') {
       return { state: 'unavailable', hasAcquiredNumber, ...(expiresAt ? { expiresAt } : {}) };
@@ -757,19 +734,18 @@ export class ActivationAuthorizations {
       ...(authorization.acquired_at ? { acquiredAt: authorization.acquired_at } : {}),
       ...(authorization.cancel_available_at ? { cancelAvailableAt: authorization.cancel_available_at } : {}),
       ...(authorization.number_expires_at ? { numberExpiresAt: authorization.number_expires_at } : {}),
-      remainingNumberCount,
       ...(authorization.acquisition_status ? { acquisitionState: authorization.acquisition_status === 'manual' ? 'manual' as const : 'confirming' as const } : {}),
       // 领取截止后不得更换号码或创建后继号码：窗口内的当前号码只能结束使用。
       // waiting_sms 必然已领取，领取时写入的截止时间保证 expiresAt 已定义，防御分支只为类型安全。
       ...(authorization.activation_status === 'waiting_sms'
-        ? { currentNumberAction: (expiresAt === undefined || expiresAt <= now || remainingNumberCount === 0) ? 'end' as const : 'replace' as const } : {}),
+        ? { currentNumberAction: (expiresAt === undefined || expiresAt <= now) ? 'end' as const : 'replace' as const } : {}),
       ...(authorization.activation_status === 'waiting_sms'
         && authorization.cancel_available_at && authorization.cancel_available_at <= now
         ? { currentNumberActionAvailable: true } : {}),
       ...(authorization.activation_status === 'cancellation_confirming'
         ? { currentNumberActionInProgress: authorization.end_use_pending ? 'end' as const : 'replace' as const } : {}),
       ...(authorization.last_activation_status === 'manual_reconciliation' && authorization.last_activation_timed_out_at ? { activationTimeoutInProgress: true } : {}),
-      ...(authorization.last_activation_status === 'timed_out' && remainingNumberCount > 0 ? { nextNumberAvailable: true } : {}),
+      ...(authorization.last_activation_status === 'timed_out' ? { nextNumberAvailable: true } : {}),
       ...(authorization.status === 'result_available' ? { smsDelivered: true } : {}),
       ...(authorization.sms_code ? { verificationCode: authorization.sms_code } : {}),
       ...(optionalDate(authorization.verification_requested_at) ? { verificationRequestedAt: authorization.verification_requested_at! } : {}),
@@ -1225,7 +1201,6 @@ export class ActivationAuthorizations {
       );
       // 供应商超时确认是推动父授权排序的真实业务事实。
       await this.touchLastActivity(client, confirmedAuthorizationId, this.now());
-      await this.endForExhaustedQuota(client, confirmedAuthorizationId, this.now());
     });
   }
 
@@ -1412,11 +1387,7 @@ export class ActivationAuthorizations {
       } else if (!accessible) {
         return { kind: 'unavailable' };
       }
-      const candidates = await client.query<{ has_unused: boolean }>(
-        'SELECT EXISTS (SELECT 1 FROM authorization_candidate_countries WHERE authorization_id = $1 AND used_at IS NULL) AS has_unused',
-        [authorization.id],
-      );
-      const endingUse = acquisitionExpiresAt <= now || !candidates.rows[0]?.has_unused;
+      const endingUse = acquisitionExpiresAt <= now;
       const currentResult = await client.query<{ provider_activation_id: string; cancel_available_at: Date; cancellation_retry_after: Date | null }>(
         `SELECT provider_activation_id, cancel_available_at, cancellation_retry_after FROM supplier_activations
          WHERE authorization_id = $1 AND status = 'waiting_sms' FOR UPDATE`,
@@ -1560,15 +1531,11 @@ export class ActivationAuthorizations {
           }
         }
       } catch (error) {
-        // 供应商请求异常：保持取消确认状态；网络错误 warn、格式错误 error 分开记录；
-        // 释放租约 token，保留 cancellation_retry_after 重试期限，由专用定时器在期限到达后继续对账，不会以零延迟重试。
+        // 供应商请求异常时保持取消确认状态，保留已设置的重试时间。
         logProviderStatus(activation.provider_activation_id, providerStatusOutcomeOf(error));
-        await this.database.pool.query(
-          `UPDATE supplier_activations
-           SET cancellation_reconciliation_claimed_at = NULL, cancellation_reconciliation_claim_token = NULL
-           WHERE provider_activation_id = $1 AND cancellation_reconciliation_claim_token = $2`,
-          [activation.provider_activation_id, claimToken],
-        ).catch(() => undefined);
+      } finally {
+        // 对账结束后释放租约。若已记录的短信不在号码窗口内，下一次仍按重试时间查询。
+        await this.releaseCancellationLease(activation.provider_activation_id, claimToken);
       }
     }
   }
@@ -1788,7 +1755,9 @@ export class ActivationAuthorizations {
          WHERE id = $1`,
         [activation.id, confirmedAt, replacementAllowed],
       );
-      if (endsUse) await this.endForExhaustedQuota(client, activation.authorization_id, confirmedAt);
+      if (acquisitionExpiresAt !== null && acquisitionExpiresAt <= confirmedAt) {
+        await this.expireAuthorization(client, activation.authorization_id, confirmedAt);
+      }
       await client.query(
         `INSERT INTO supplier_activation_refunds (supplier_activation_id, amount, currency, confirmed_at)
          VALUES ($1, $2, $3, $4) ON CONFLICT (supplier_activation_id) DO NOTHING`,
@@ -1828,7 +1797,6 @@ export class ActivationAuthorizations {
     client: PoolClient,
     authorizationId: string,
     offers: HeroSmsOffer[],
-    maxPrice: number,
   ): Promise<PreparedNumberAcquisition> {
     const authorizationResult = await client.query<{ status: string; number_acquisition_expires_at: Date | null }>(
       'SELECT status, number_acquisition_expires_at FROM activation_authorizations WHERE id = $1 FOR UPDATE',
@@ -1851,25 +1819,33 @@ export class ActivationAuthorizations {
     );
     if (active.rowCount) return { kind: 'already-active' };
 
-    const candidatesResult = await client.query<{ position: number; country_id: number }>(
-      'SELECT position, country_id FROM authorization_candidate_countries WHERE authorization_id = $1 AND used_at IS NULL ORDER BY position',
-      [authorizationId],
+    const locations = await this.database.completeDefaultCandidateLocationsFor(client);
+    const settings = await client.query<{ candidate_revision: string; max_price: string }>(
+      'SELECT candidate_revision, max_price_per_number::text AS max_price FROM app_settings WHERE singleton = true',
     );
-    if (!candidatesResult.rowCount) return { kind: 'no-candidates' };
+    const config = settings.rows[0];
+    if (!locations || !config) return { kind: 'configuration-error' };
+
+    const previous = await client.query<{ configured_position: number }>(
+      `SELECT configured_position FROM authorization_candidate_countries
+       WHERE authorization_id = $1 AND candidate_revision = $2 AND used_at IS NOT NULL
+       ORDER BY position DESC LIMIT 1`,
+      [authorizationId, config.candidate_revision],
+    );
+    const startIndex = (previous.rows[0]?.configured_position ?? 0) % locations.length;
+    const orderedLocations = [...locations.slice(startIndex), ...locations.slice(0, startIndex)];
 
     const offerByCountry = new Map(
       offers
         .filter((offer) => offer.serviceCode === this.openAiServiceCode)
         .map((offer) => [offer.countryId, offer]),
     );
-    const candidates: PreparedNumberCandidate[] = [];
-    for (const candidate of candidatesResult.rows) {
-      const offer = offerByCountry.get(candidate.country_id);
-      const budgetStock = offer ? budgetStockAtPrice(offer.map, maxPrice) : 0;
-      if (budgetStock === 0) continue;
-      candidates.push({ position: candidate.position, countryId: candidate.country_id, requestedPrice: maxPrice });
-    }
-    return { kind: 'ready', candidates };
+    const maxPrice = Number(config.max_price);
+    const candidates = orderedLocations.filter((candidate) => {
+      const offer = offerByCountry.get(candidate.countryId);
+      return offer && budgetStockAtPrice(offer.map, maxPrice) > 0;
+    });
+    return { kind: 'ready', candidates, revision: config.candidate_revision, maxPrice };
   }
 
   private async numberAcquisitionAvailability(
@@ -1935,12 +1911,8 @@ export class ActivationAuthorizations {
         }
 
         let offers: HeroSmsOffer[];
-        let maxPrice: number;
         try {
-          [offers, maxPrice] = await Promise.all([
-            this.heroSms.offers(),
-            this.database.maxPricePerNumber(),
-          ]);
+          offers = await this.heroSms.offers();
         } catch {
           await clearPendingReplacement();
           return 'error';
@@ -1949,7 +1921,7 @@ export class ActivationAuthorizations {
         let prepared: PreparedNumberAcquisition;
         await client.query('BEGIN');
         try {
-          prepared = await this.prepareNumberAcquisition(client, authorizationId, offers, maxPrice);
+          prepared = await this.prepareNumberAcquisition(client, authorizationId, offers);
           await client.query('COMMIT');
         } catch (error) {
           await client.query('ROLLBACK').catch(() => undefined);
@@ -1960,11 +1932,6 @@ export class ActivationAuthorizations {
           if (prepared.kind === 'configuration-error') {
             await clearPendingReplacement();
             return 'error';
-          }
-          if (prepared.kind === 'no-candidates') {
-            await this.endForExhaustedQuota(client, authorizationId, this.now());
-            await clearPendingReplacement();
-            return 'no-numbers';
           }
           if (prepared.kind !== 'already-active' || options.clearPendingReplacement) await clearPendingReplacement();
           return prepared.kind;
@@ -1977,18 +1944,27 @@ export class ActivationAuthorizations {
 
         for (const candidate of prepared.candidates) {
           const requestedAt = this.now();
-          const request = await client.query<{ id: string }>(
-            `INSERT INTO number_acquisition_requests
-              (authorization_id, candidate_position, country_id, requested_price, status, requested_at, updated_at)
-             SELECT auth.id, $2, $3, $4, 'requesting', $5, $5
-             FROM activation_authorizations auth
-             WHERE auth.id = $1 AND auth.status = 'in_progress'
-               AND auth.number_acquisition_expires_at > $5
-             RETURNING id`,
-            [authorizationId, candidate.position, candidate.countryId, candidate.requestedPrice, requestedAt],
+          // 每次实际尝试保存独立的地区记录，供后续显示与对账。
+          const request = await client.query<{ id: string; candidate_position: number }>(
+            `WITH location AS (
+               INSERT INTO authorization_candidate_countries
+                 (authorization_id, position, country_id, country_name, candidate_revision, configured_position)
+               SELECT auth.id,
+                      (SELECT COALESCE(MAX(position), 0) + 1 FROM authorization_candidate_countries WHERE authorization_id = auth.id),
+                      $2, $3, $4, $5
+               FROM activation_authorizations auth
+               WHERE auth.id = $1 AND auth.status = 'in_progress'
+                 AND auth.number_acquisition_expires_at > $7
+               RETURNING authorization_id, position, country_id
+             )
+             INSERT INTO number_acquisition_requests
+               (authorization_id, candidate_position, country_id, requested_price, status, requested_at, updated_at)
+             SELECT authorization_id, position, country_id, $6, 'requesting', $7, $7 FROM location
+             RETURNING id, candidate_position`,
+            [authorizationId, candidate.countryId, candidate.countryName, prepared.revision, candidate.position, prepared.maxPrice, requestedAt],
           );
-          const requestId = request.rows[0]?.id;
-          if (!requestId) {
+          const acquisition = request.rows[0];
+          if (!acquisition) {
             const currentResult = await client.query<{ status: string; number_acquisition_expires_at: Date | null }>(
               'SELECT status, number_acquisition_expires_at FROM activation_authorizations WHERE id = $1',
               [authorizationId],
@@ -2009,6 +1985,7 @@ export class ActivationAuthorizations {
             return 'error';
           }
 
+          const requestId = acquisition.id;
           const currentAuthorization = await client.query<{ status: string; number_acquisition_expires_at: Date | null }>(
             'SELECT status, number_acquisition_expires_at FROM activation_authorizations WHERE id = $1',
             [authorizationId],
@@ -2050,7 +2027,7 @@ export class ActivationAuthorizations {
 
           let number: HeroSmsNumber;
           try {
-            number = await this.heroSms.getNumber(this.openAiServiceCode, candidate.countryId, candidate.requestedPrice);
+            number = await this.heroSms.getNumber(this.openAiServiceCode, candidate.countryId, prepared.maxPrice);
           } catch (error) {
             if (error instanceof HeroSmsResponseError && error.kind === 'uncertain') {
               await client.query(
@@ -2072,7 +2049,7 @@ export class ActivationAuthorizations {
 
           try {
             const deliverable = await this.persistSuccessfulAcquisition(
-              client, requestId, authorizationId, candidate.position, candidate.countryId, candidate.requestedPrice, number,
+              client, requestId, authorizationId, acquisition.candidate_position, candidate.countryId, prepared.maxPrice, number,
             );
             return deliverable ? 'acquired' : 'expired';
           } catch {
@@ -2137,17 +2114,8 @@ export class ActivationAuthorizations {
         return undefined;
       }
       if (authorization.status === 'unclaimed') {
-        const configuredLocations = await this.database.completeDefaultCandidateLocationsFor(client);
-        if (!configuredLocations) return 'claim-failed' as const;
+        if (!await this.database.completeDefaultCandidateLocationsFor(client)) return 'claim-failed' as const;
         const numberAcquisitionExpiresAt = new Date(now.getTime() + CLAIM_ACQUISITION_LIFETIME_MS);
-        for (const location of configuredLocations) {
-          await client.query(
-            `INSERT INTO authorization_candidate_countries
-              (authorization_id, position, country_id, country_name)
-             VALUES ($1, $2, $3, $4)`,
-            [authorization.id, location.position, location.countryId, location.countryName],
-          );
-        }
         await client.query(
           `UPDATE activation_authorizations
            SET status = 'in_progress', claimed_at = $2, number_acquisition_expires_at = $3,
