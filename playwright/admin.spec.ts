@@ -70,11 +70,7 @@ async function createAuthorization(app: App, cookie: string, csrf: string): Prom
 
 test('桌面视口完成管理员登录、设置默认候选地区、预检确认和授权已创建页', async ({ browser }) => {
   const database = new Database(databaseUrl!);
-  const app = await createApp(config, database, {
-    heroSms,
-    now: () => new Date('2026-08-01T00:00:00.000Z'),
-    heroSmsSettingsWarmup: true,
-  });
+  const app = await createApp(config, database, { heroSms, now: () => new Date('2026-08-01T00:00:00.000Z') });
   await app.listen({ host: '127.0.0.1', port: 32124 });
   try {
     const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, permissions: ['clipboard-read', 'clipboard-write'] });

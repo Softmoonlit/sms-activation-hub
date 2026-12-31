@@ -84,7 +84,7 @@ function csrfValue(body: string): string {
 async function openApplication(heroSmsOverride: HeroSms = heroSms): Promise<OpenApplication> {
   const testConfig = { ...config, sessionSecret: `${config.sessionSecret}-${randomUUID()}` };
   const database = new Database(testConfig.databaseUrl);
-  const app = await createApp(testConfig, database, { heroSms: heroSmsOverride, heroSmsSettingsWarmup: true });
+  const app = await createApp(testConfig, database, { heroSms: heroSmsOverride });
   return { app, database };
 }
 
@@ -108,15 +108,6 @@ async function login(app: FastifyInstance): Promise<{ adminCookie: string; csrfC
 
 function sessionCookie(session: { adminCookie: string; csrfCookie: string }): string {
   return `admin_session=${session.adminCookie}; admin_csrf=${session.csrfCookie}`;
-}
-
-async function waitForSettingsText(app: FastifyInstance, cookie: string, expected: RegExp): Promise<InjectionResponse> {
-  for (let attempt = 0; attempt < 50; attempt += 1) {
-    const response = await app.inject({ method: 'GET', url: `/${config.adminPath}/settings`, headers: { cookie } });
-    if (expected.test(response.body)) return response;
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-  throw new Error(`设置页未出现预期内容：${expected.source}`);
 }
 
 if (!databaseUrl) {
@@ -431,86 +422,6 @@ if (!databaseUrl) {
       assert.equal(settings.statusCode, 200);
       assert.doesNotMatch(settings.body, /<\/script><script>alert\(1\)<\/script>/);
       assert.match(settings.body, /\\u003c\/script\\u003e\\u003cscript\\u003ealert\(1\)\\u003c\/script\\u003e/);
-    } finally {
-      await app.close();
-    }
-  });
-
-  test('HeroSMS 刷新悬挂时设置页立即降级返回，并发访问共享同一次刷新', async () => {
-    let releaseRefresh: (() => void) | undefined;
-    const refreshGate = new Promise<void>((resolve) => { releaseRefresh = resolve; });
-    const calls = { balance: 0, services: 0, countries: 0, offers: 0 };
-    const delayedHeroSms: HeroSms = {
-      ...heroSms,
-      balance: async () => { calls.balance += 1; await refreshGate; return heroSms.balance(); },
-      services: async () => { calls.services += 1; await refreshGate; return heroSms.services(); },
-      countries: async () => { calls.countries += 1; await refreshGate; return heroSms.countries(); },
-      offers: async () => { calls.offers += 1; await refreshGate; return heroSms.offers(); },
-    };
-    const { app } = await openApplication(delayedHeroSms);
-    try {
-      const session = await login(app);
-      const cookie = sessionCookie(session);
-      let timeout: NodeJS.Timeout | undefined;
-      const settings = await Promise.race([
-        app.inject({ method: 'GET', url: `/${config.adminPath}/settings`, headers: { cookie } }),
-        new Promise<never>((_resolve, reject) => {
-          timeout = setTimeout(() => reject(new Error('设置页不应等待 HeroSMS 刷新')), 1_000);
-        }),
-      ]).finally(() => { if (timeout) clearTimeout(timeout); });
-      assert.equal(settings.statusCode, 200);
-      assert.match(settings.body, /正在后台读取 HeroSMS 设置/);
-
-      const concurrent = await Promise.all(Array.from({ length: 3 }, () => (
-        app.inject({ method: 'GET', url: `/${config.adminPath}/settings`, headers: { cookie } })
-      )));
-      assert.ok(concurrent.every((response) => response.statusCode === 200));
-      assert.deepEqual(calls, { balance: 1, services: 1, countries: 1, offers: 1 });
-
-      releaseRefresh?.();
-      const refreshed = await waitForSettingsText(app, cookie, /HeroSMS 已连接/);
-      assert.match(refreshed.body, /12\.50/);
-    } finally {
-      releaseRefresh?.();
-      await app.close();
-    }
-  });
-
-  test('HeroSMS 后台刷新失败时保留最近完整快照并明确标记数据可能变化', async () => {
-    let unavailable = false;
-    const flakyHeroSms: HeroSms = {
-      ...heroSms,
-      balance: async () => {
-        if (unavailable) throw new Error('HeroSMS 暂时不可用');
-        return heroSms.balance();
-      },
-    };
-    const { app, database } = await openApplication(flakyHeroSms);
-    try {
-      await database.saveCandidateSettings([
-        { countryId: 1, countryName: '中国' },
-        { countryId: 2, countryName: '美国' },
-        { countryId: 3, countryName: '英国' },
-      ], 0.11);
-      const session = await login(app);
-      const cookie = sessionCookie(session);
-      await waitForSettingsText(app, cookie, /HeroSMS 已连接/);
-
-      unavailable = true;
-      const saved = await app.inject({
-        method: 'POST',
-        url: `/${config.adminPath}/settings`,
-        headers: { cookie, 'content-type': 'application/x-www-form-urlencoded', origin },
-        payload: `csrf=${encodeURIComponent(session.csrfCookie)}&candidateCount=3&maxPricePerNumber=0.11&candidate1=1&candidate2=2&candidate3=3`,
-      });
-      assert.equal(saved.statusCode, 303);
-
-      const stale = await app.inject({ method: 'GET', url: `/${config.adminPath}/settings`, headers: { cookie } });
-      assert.equal(stale.statusCode, 200);
-      assert.match(stale.body, /最近一次后台刷新失败，将自动重试/);
-      assert.match(stale.body, /余额、报价和库存可能已变化/);
-      assert.match(stale.body, /12\.50/);
-      assert.match(stale.body, /美国，默认价 0\.18，预算内可取 2/);
     } finally {
       await app.close();
     }
