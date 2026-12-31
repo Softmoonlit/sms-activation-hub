@@ -720,6 +720,10 @@ export interface AppDependencies {
   tokenGenerator?: AuthorizationTokenGeneratorInput;
   /** 短信轮询独立调度器步长；默认 SMS_POLL_INTERVAL_MS（约 20 秒），测试可注入小间隔驱动回归锚。 */
   smsPollIntervalMs?: number;
+  /** HeroSMS 设置快照到期检查周期；快照自身控制五分钟刷新与失败退避。 */
+  heroSmsSettingsRefreshCheckMs?: number;
+  /** 应用创建时立即预热 HeroSMS 设置快照；生产入口开启，其他业务测试默认关闭。 */
+  heroSmsSettingsWarmup?: boolean;
 }
 
 export async function createApp(config: AppConfig, database = new Database(config.databaseUrl), dependencies: AppDependencies = {}): Promise<FastifyInstance> {
@@ -753,6 +757,7 @@ export async function createApp(config: AppConfig, database = new Database(confi
     pendingFinishTasks.add(task);
     void task.then(() => { pendingFinishTasks.delete(task); });
   };
+  if (dependencies.heroSmsSettingsWarmup) trackPromise(defaultCandidateLocations.refreshIfDue());
   let authorizationExpiryTimer: NodeJS.Timeout | undefined;
   let revocationCancellationTimer: NodeJS.Timeout | undefined;
   let cancellationConfirmationReconciliationTimer: NodeJS.Timeout | undefined;
@@ -1368,6 +1373,11 @@ export async function createApp(config: AppConfig, database = new Database(confi
       .finally(() => { backgroundTasksRunning = false; });
   }, 60_000);
   expirationSweep.unref();
+  const heroSmsSettingsRefreshSweep = setInterval(() => {
+    if (closing) return;
+    trackPromise(defaultCandidateLocations.refreshIfDue());
+  }, dependencies.heroSmsSettingsRefreshCheckMs ?? 60_000);
+  heroSmsSettingsRefreshSweep.unref();
   // 短信轮询是 webhook 丢失时兜底恢复的唯一通道，脱离 60 秒通用后台扫描，
   // 由独立短间隔调度器按约 20 秒驱动；其余后台任务扫描频率不变。
   // sms_poll_after 推进步长与调度间隔一致，重复触发由运行中守卫与数据库提前推进共同兜住。
@@ -1390,12 +1400,14 @@ export async function createApp(config: AppConfig, database = new Database(confi
   app.addHook('onClose', async () => {
     closing = true;
     clearInterval(expirationSweep);
+    clearInterval(heroSmsSettingsRefreshSweep);
     clearInterval(smsPollSweep);
     if (authorizationExpiryTimer) clearTimeout(authorizationExpiryTimer);
     if (revocationCancellationTimer) clearTimeout(revocationCancellationTimer);
     if (cancellationConfirmationReconciliationTimer) clearTimeout(cancellationConfirmationReconciliationTimer);
     if (pendingReplacementCancellationTimer) clearTimeout(pendingReplacementCancellationTimer);
     await Promise.all(pendingFinishTasks);
+    await defaultCandidateLocations.waitForRefresh();
     await database.close();
   });
   return app;
